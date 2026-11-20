@@ -15,6 +15,7 @@ venv/
 !.env.example
 .idea/
 .vscode/
+.worktrees/
 
 # Pressure-test inputs and generated artifacts
 *.apk
