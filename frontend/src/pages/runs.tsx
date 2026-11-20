@@ -10,7 +10,7 @@ import { api } from "../api";
 import { EmptyState, StatusBadge } from "../components/common";
 import { formatDate, formatDuration, formatMinutes, localizeRuntimeText, messageOf } from "../lib/format";
 import { phaseLabel, runStatusLabel } from "../lib/labels";
-import { isActiveRun, runProgress, taskDevicesForRun } from "../lib/runs";
+import { activeTaskDevicesForRun, isActiveRun, runProgress } from "../lib/runs";
 import { ReportStatus, copyToClipboard } from "./pages";
 import type { Device, ReplayProgress, Report, Run, TestReport, View } from "../types";
 
@@ -32,8 +32,8 @@ export function RunFlow({ run }: { run: Run }) {
     { label: "压力执行", note: "采集运行证据" },
     { label: "证据归档", note: "整理测试结果" },
   ];
-  const terminal = ["completed", "stopped", "failed"].includes(run.status);
-  const completed = run.status === "completed";
+  const terminal = ["completed", "completed_with_gaps", "stopped", "failed"].includes(run.status);
+  const completed = ["completed", "completed_with_gaps"].includes(run.status);
   const currentStep = run.status === "queued" || run.status === "preparing"
     ? 0
     : ["awaiting_install", "installing"].includes(run.status)
@@ -63,7 +63,7 @@ export function RunFlow({ run }: { run: Run }) {
 }
 
 export function ActiveRunMonitor({ run, devices, busyAction, onStop, onResume, onEnd, onConfirmInstall }: Omit<RunsPageProps, "runs" | "onNavigate"> & { run: Run }) {
-  const activeDevices = taskDevicesForRun(run, devices);
+  const activeDevices = activeTaskDevicesForRun(run, devices);
   const lines = (run.log || "").split(/\r?\n/).filter(Boolean).slice(-100);
   const installationDevices = run.installation?.devices ? Object.values(run.installation.devices) : [];
   const installedCount = installationDevices.filter((item) => item.installed).length;

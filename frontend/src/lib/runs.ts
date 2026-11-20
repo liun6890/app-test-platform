@@ -51,6 +51,23 @@ export function taskDevicesForRun(run: Run, devices: Device[]): Device[] {
   });
 }
 
+const TERMINAL_TASK_STATUSES = new Set([
+  "completed",
+  "completed_with_crashes",
+  "completed_with_errors",
+  "completed_with_gaps",
+  "passed",
+  "failed",
+  "stopped",
+]);
+
+export function activeTaskDevicesForRun(run: Run, devices: Device[]): Device[] {
+  return taskDevicesForRun(run, devices).filter((device) => {
+    const status = String(device.status || device.reportStatus || "");
+    return !TERMINAL_TASK_STATUSES.has(status) || Boolean(device.canResume || device.canEnd);
+  });
+}
+
 export function runProgress(run: Run, devices: Device[]): number {
   const values = taskDevicesForRun(run, devices).map((device) => Number(device.progress) || 0);
   if (!values.length) return 0;

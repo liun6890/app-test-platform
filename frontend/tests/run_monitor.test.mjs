@@ -71,7 +71,7 @@ for (const [id, serial, operations] of [["WEB-second", "honor", 34098], ["WEB-th
   });
 }
 
-test("the original task keeps its terminal result when a replacement owns the live device", () => {
+test("the active monitor omits a terminal device when a replacement owns the live device", () => {
   const original = run("WEB-original", "honor", 118);
   original.deviceProgress.honor = {
     ...original.deviceProgress.honor, status: "completed_with_errors", progress: 1,
@@ -82,8 +82,8 @@ test("the original task keeps its terminal result when a replacement owns the li
     ...actions, run: original,
     devices: [{ ...liveDevices[0], jobId: "WEB-second", status: "running", operations: 34098 }],
   }));
-  assert.ok(html.includes('class="panel run-device-card"'));
-  assert.ok(html.includes("118"));
+  assert.ok(!html.includes('class="panel run-device-card"'));
+  assert.ok(!html.includes("118"));
   assert.ok(!html.includes((34098).toLocaleString()));
   assert.ok(!html.includes("手动结束本设备测试"));
 });

@@ -65,6 +65,7 @@ export const runStatusLabels: Record<string, string> = {
   completed: "已完成", stopped: "已停止", failed: "失败", unknown: "状态未知",
 };
 Object.assign(runStatusLabels, {
+  completed_with_gaps: "完成（有缺口）",
   recovering: "恢复中",
   waiting_for_device: "等待设备回连",
   resuming: "继续运行中",

@@ -12,7 +12,7 @@ import { EmptyState, StatusBadge, Toggle } from "../components/common";
 import { formatDate, formatDuration, formatMinutes, localizeRuntimeText, messageOf } from "../lib/format";
 import { phaseLabel, runStatusLabel } from "../lib/labels";
 import { runningDeviceCount, testDiagnosis } from "../lib/diagnosis";
-import { MAX_SAFE_WORKERS, isActiveRun, runProgress, taskDevicesForRun, configFromTemplate, preflightFailureDetails, validRunParameters } from "../lib/runs";
+import { MAX_SAFE_WORKERS, activeTaskDevicesForRun, isActiveRun, runProgress, configFromTemplate, preflightFailureDetails, validRunParameters } from "../lib/runs";
 import type {
   ConfigTemplate, Device, DeviceGroup, DeviceStatus, PreflightResult, Report, Run, TestConfig, TestReport, View,
 } from "../types";
@@ -25,7 +25,7 @@ export function Overview({ devices, runs, reports, onNavigate, onStop, onResume,
   const todayReports = reports.filter((report) => report.finishedAt && new Date(report.finishedAt).toDateString() === today);
   const crashes = todayReports.reduce((sum, report) => sum + report.crashes, 0);
   const seconds = todayReports.reduce((sum, report) => sum + report.durationSeconds, 0);
-  const runDevices = activeRun ? taskDevicesForRun(activeRun, devices) : [];
+  const runDevices = activeRun ? activeTaskDevicesForRun(activeRun, devices) : [];
   const logLines = (activeRun?.log || "").split(/\r?\n/).filter(Boolean).slice(-5).reverse();
 
   return (
@@ -501,7 +501,7 @@ export function ConfigPage({ config, templates, devices, selectedDevices, prefli
 
 export function LegacyRunsPage({ runs, devices, busyAction, onStop, onResume, onEnd, onConfirmInstall, onNavigate }: { runs: Run[]; devices: Device[]; busyAction: string | null; onStop: (run: Run) => void; onResume: (jobId: string, serial: string) => void; onEnd: (jobId: string, serial: string) => void; onConfirmInstall: (run: Run) => void; onNavigate: (view: View) => void }) {
   const active = runs.find(isActiveRun) || null;
-  const activeDevices = active ? devices.filter((device) => device.jobId === active.id) : [];
+  const activeDevices = active ? activeTaskDevicesForRun(active, devices) : [];
   const lines = (active?.log || "").split(/\r?\n/).filter(Boolean).slice(-100);
   if (!active && !runs.length) return <section className="panel page-panel"><EmptyState icon={Activity} title="还没有测试任务" note="选择设备并配置安装包后启动压测" action={<button className="primary-button" type="button" onClick={() => onNavigate("config")}><Play size={16} />新建测试</button>} /></section>;
   return (

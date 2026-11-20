@@ -110,7 +110,7 @@ export interface ScenarioStartPage {
   description: string;
 }
 
-export type RunStatus = "queued" | "awaiting_install" | "preparing" | "installing" | "running" | "recovering" | "waiting_for_device" | "resuming" | "paused" | "needs_manual_resume" | "stopping" | "completed" | "stopped" | "failed" | "unknown";
+export type RunStatus = "queued" | "awaiting_install" | "preparing" | "installing" | "running" | "recovering" | "waiting_for_device" | "resuming" | "paused" | "needs_manual_resume" | "stopping" | "completed" | "completed_with_gaps" | "stopped" | "failed" | "unknown";
 
 export interface InstallationState {
   required: boolean;

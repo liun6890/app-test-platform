@@ -4156,9 +4156,9 @@ def _dispatch_persisted_recovery_once(job: Dict[str, Any]) -> bool:
     )
     # An explicit request is an operator opt-in and must be dispatched even
     # when the persisted configuration uses manual mode (or has automatic
-    # recovery disabled).  Without a request, retain the old automatic gate.
-    if not automatic_enabled and not pending_request_serials:
-        return False
+    # recovery disabled).  A background scan without that opt-in must not
+    # launch recoverable workers, but it still needs to classify durable
+    # ``needs_manual_resume`` evidence so an expired run can be finalized.
     live_claims = _live_resume_claim_serials(job)
     max_attempts = int(resume.get("max_attempts", 3) or 0)
     candidates: List[str] = []
@@ -4180,6 +4180,11 @@ def _dispatch_persisted_recovery_once(job: Dict[str, Any]) -> bool:
                 | {"resuming"}
             ):
                 continue
+        elif state == "needs_manual_resume":
+            # This state is a durable manual gate, not a candidate for an
+            # automatic launch.  Keep it visible to the expiration path below
+            # after checking claims and artifacts.
+            pass
         elif (
             not automatic_enabled
             or (state not in AUTOMATIC_RECOVERY_STATES and state != "recovering")
@@ -4191,6 +4196,9 @@ def _dispatch_persisted_recovery_once(job: Dict[str, Any]) -> bool:
         if serial in live_claims or _live_process_owners(job, serial):
             continue
         if not item.get("has_artifact"):
+            continue
+        if state == "needs_manual_resume" and not explicit_request:
+            manual_required = True
             continue
         report = item.get("report") if isinstance(item.get("report"), Mapping) else {}
         checkpoint = item.get("checkpoint") if isinstance(item.get("checkpoint"), Mapping) else {}

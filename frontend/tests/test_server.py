@@ -1132,6 +1132,80 @@ class ResumeSchedulerTests(unittest.TestCase):
                 server.JOBS.clear()
                 server.JOBS.update(previous_jobs)
 
+    def _manual_recovery_job(self, root: Path, *, started_at: str) -> tuple[Path, Path]:
+        runs_root, job_dir, report_dir = self._write_persisted_job(root)
+        config_path = job_dir / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["resume"]["mode"] = "manual"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        for name in ("report.json", "checkpoint.json"):
+            path = report_dir / name
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["status"] = "needs_manual_resume"
+            value["resume_state"] = "needs_manual_resume"
+            value["last_error"] = "wait_for_device_timeout"
+            path.write_text(json.dumps(value), encoding="utf-8")
+        job_path = job_dir / "job.json"
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        job["status"] = "running"
+        job["phase"] = "running"
+        job["startedAt"] = started_at
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+        return runs_root, job_dir
+
+    def test_expired_manual_recovery_is_finalized_with_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root, _job_dir = self._manual_recovery_job(
+                Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+            )
+            previous_jobs = dict(server.JOBS)
+            server.JOBS.clear()
+            try:
+                with (
+                    mock.patch.object(server, "RUN_ROOT", runs_root),
+                    mock.patch.object(server, "_launch_job_cli") as launch,
+                    mock.patch.object(server, "persist_job"),
+                ):
+                    server.load_persisted_jobs()
+                    job = server.JOBS["WEB-resume"]
+                    job["status"] = "running"
+                    job["phase"] = "running"
+                    server.refresh_job(job)
+
+                self.assertEqual("completed_with_gaps", job["status"])
+                self.assertTrue(job["finishedAt"])
+                self.assertEqual(1, job["exitCode"])
+                launch.assert_not_called()
+            finally:
+                server.JOBS.clear()
+                server.JOBS.update(previous_jobs)
+
+    def test_manual_recovery_inside_window_stays_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root, _job_dir = self._manual_recovery_job(
+                Path(temporary), started_at=server.utc_now()
+            )
+            previous_jobs = dict(server.JOBS)
+            server.JOBS.clear()
+            try:
+                with (
+                    mock.patch.object(server, "RUN_ROOT", runs_root),
+                    mock.patch.object(server, "_launch_job_cli") as launch,
+                    mock.patch.object(server, "persist_job"),
+                ):
+                    server.load_persisted_jobs()
+                    job = server.JOBS["WEB-resume"]
+                    job["status"] = "running"
+                    job["phase"] = "running"
+                    server.refresh_job(job)
+
+                self.assertEqual("needs_manual_resume", job["status"])
+                self.assertIsNone(job.get("finishedAt"))
+                launch.assert_not_called()
+            finally:
+                server.JOBS.clear()
+                server.JOBS.update(previous_jobs)
+
     def test_explicit_request_dispatches_manual_mode_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             runs_root, job_dir, report_dir = self._write_persisted_job(Path(temporary))

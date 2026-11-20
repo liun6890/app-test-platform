@@ -42,7 +42,7 @@ test("runtime messages are localized for the operator", () => {
 });
 
 test("run status labels cover every phase the console can show", () => {
-  for (const status of ["queued", "preparing", "running", "recovering", "waiting_for_device", "resuming", "paused", "needs_manual_resume", "completed", "failed"]) {
+  for (const status of ["queued", "preparing", "running", "recovering", "waiting_for_device", "resuming", "paused", "needs_manual_resume", "completed", "completed_with_gaps", "failed"]) {
     const label = labels.runStatusLabel(status);
     assert.ok(label && label !== "状态未知", `missing label for ${status}`);
   }
@@ -60,6 +60,23 @@ test("run progress averages the device progress snapshots", () => {
   const run = { devices: ["a", "b"], deviceProgress: { a: { progress: 40 }, b: { progress: 80 } } };
   assert.equal(runs.runProgress(run, []), 60);
   assert.equal(runs.runProgress({ devices: [], deviceProgress: {} }, []), 0);
+});
+
+test("active task devices omit terminal reports but keep aggregate progress", () => {
+  const run = {
+    devices: ["done", "waiting"],
+    deviceProgress: { done: { progress: 100 }, waiting: { progress: 50 } },
+    reports: [
+      { deviceSerial: "done", status: "passed", pressurePercent: 100 },
+      { deviceSerial: "waiting", status: "needs_manual_resume", pressurePercent: 50 },
+    ],
+  };
+
+  assert.deepEqual(
+    runs.activeTaskDevicesForRun(run, []).map((device) => device.serial),
+    ["waiting"],
+  );
+  assert.equal(runs.runProgress(run, []), 75);
 });
 
 test("parameter validation rejects out-of-range values", () => {
