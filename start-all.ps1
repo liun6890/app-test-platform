@@ -288,7 +288,21 @@ if ($CheckOnly -or -not $backendReady) {
         }
     }
 
-    $adbPath = Resolve-CommandPath @("adb.exe", "adb")
+    if (-not [string]::IsNullOrWhiteSpace($env:ADB_PATH)) {
+        $configuredAdb = $env:ADB_PATH.Trim()
+        if (Test-Path -LiteralPath $configuredAdb -PathType Leaf) {
+            $adbPath = (Resolve-Path -LiteralPath $configuredAdb).Path
+        }
+        else {
+            $adbPath = Resolve-CommandPath @($configuredAdb)
+        }
+        if ([string]::IsNullOrWhiteSpace($adbPath)) {
+            Fail ("Configured ADB_PATH was not found: {0}" -f $configuredAdb)
+        }
+    }
+    else {
+        $adbPath = Resolve-CommandPath @("adb.exe", "adb")
+    }
     if ([string]::IsNullOrWhiteSpace($adbPath)) {
         Fail "ADB was not found. Install Android Platform Tools and add adb to PATH."
     }
