@@ -9,6 +9,7 @@ important because a long run can produce gigabytes of output.
 
 from __future__ import annotations
 
+import copy
 from collections import deque
 from datetime import datetime
 import re
@@ -40,8 +41,8 @@ _KEY_RE = re.compile(
     re.I,
 )
 _CURRENT_ACTIVITY_RE = re.compile(
-    r"//\s*current\s+activity\s+is\s+"
-    r"(?P<activity>[A-Za-z_$][A-Za-z0-9_.$]*)",
+    r"//\s*(?:current\s+activity\s+is\s+|activityResuming\()"
+    r"(?P<activity>[^)\s]+)",
     re.I,
 )
 
@@ -122,10 +123,44 @@ def _event_signature(event: Mapping[str, Any]) -> Tuple[Any, ...]:
     return tuple(values)
 
 
+def _split_gestures(
+    points: List[Tuple[str, Any, Any, Optional[float]]]
+) -> List[List[Tuple[str, Any, Any, Optional[float]]]]:
+    """Split a touch stream into individual DOWN..UP gestures."""
+    groups: List[List[Tuple[str, Any, Any, Optional[float]]]] = []
+    gesture: List[Tuple[str, Any, Any, Optional[float]]] = []
+    for point in points:
+        if point[0] == "DOWN" and gesture:
+            groups.append(gesture)
+            gesture = []
+        gesture.append(point)
+    if gesture:
+        groups.append(gesture)
+    return groups
+
+
 def _build_events(builder: _Builder) -> List[Dict[str, Any]]:
     """Turn one Fastbot event block into one or two replay events."""
     if not builder.meaningful:
         return []
+    # Some engines print a single ``// Sending event #N`` marker and then run a
+    # whole burst of gestures under it.  Replaying that burst as one blob would
+    # start at the first DOWN and end at the last UP across unrelated screens,
+    # so each gesture becomes its own event with an id that cannot collide.
+    gestures = _split_gestures(builder.points)
+    if len(gestures) > 1:
+        events: List[Dict[str, Any]] = []
+        for index, gesture in enumerate(gestures, 1):
+            child = copy.copy(builder)
+            child.points = list(gesture)
+            if builder.event_id is not None:
+                child.event_id = "%s:%d:%d" % (
+                    builder.event_id,
+                    int(builder.start_offset or 0),
+                    index,
+                )
+            events.extend(_build_events(child))
+        return events
     raw_action = _action_name(builder.raw_action)
     points = builder.points
     if points:
@@ -331,9 +366,19 @@ def _parse_lines(
                 sending_id = None
             if current is None:
                 current = _Builder(sending_id, current_activity)
+                current.engine_event_number = sending_id
                 current.start_offset = offset
             elif current.engine_event_number is None:
                 current.engine_event_number = sending_id
+            elif sending_id is not None and sending_id != current.engine_event_number:
+                # Newer engines never print ``// Event id:``.  They repeat
+                # ``// Sending event #N`` for the same event (several touches)
+                # and only advance the id when the event changes, so a
+                # different id is the real block boundary.
+                emit(current)
+                current = _Builder(sending_id, current_activity)
+                current.engine_event_number = sending_id
+                current.start_offset = offset
             continue
 
         action_match = _ACTION_RE.search(line)
