@@ -787,13 +787,31 @@ def _cached_job_report_paths(job: Mapping[str, Any]) -> List[Path]:
         # report.json files appear after their device directory already exists,
         # so the root's own mtime is not enough: one early walk cached an empty
         # list and hid every device for the whole run.
-        children = tuple(
-            sorted(
-                (child.name, int(child.stat().st_mtime_ns))
-                for child in root_path.iterdir()
-                if child.is_dir()
+        children = []
+        for child in root_path.iterdir():
+            if not child.is_dir():
+                continue
+            child_stat = child.stat()
+            report_path = child / "report.json"
+            try:
+                report_stat = report_path.stat()
+                report_identity = (
+                    int(report_stat.st_mtime_ns),
+                    int(report_stat.st_size),
+                )
+            except OSError:
+                # On Windows, creating a file does not update the parent
+                # directory's mtime.  Keep the absence itself in the key so a
+                # later report.json creation invalidates an earlier empty walk.
+                report_identity = None
+            children.append(
+                (
+                    child.name,
+                    int(child_stat.st_mtime_ns),
+                    report_identity,
+                )
             )
-        )
+        children = tuple(sorted(children))
     except OSError:
         return []
     key = (int(stat.st_mtime_ns), children)
