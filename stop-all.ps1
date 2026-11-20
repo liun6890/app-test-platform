@@ -61,7 +61,7 @@ if (-not $Force) {
         try {
             $response = Invoke-WebRequest -Uri $runsUrl -UseBasicParsing -TimeoutSec 30
             $runs = @((($response.Content | ConvertFrom-Json).runs))
-            $terminalStates = @("completed", "failed", "stopped", "cancelled", "manually_ended")
+            $terminalStates = @("completed", "completed_with_gaps", "failed", "stopped", "cancelled", "manually_ended")
             $activeRuns = @($runs | Where-Object { [string]$_.status -notin $terminalStates })
             if ($activeRuns.Count -gt 0) {
                 Write-Host ("Refusing to stop services: {0} test job(s) are active." -f $activeRuns.Count) -ForegroundColor Yellow

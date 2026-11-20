@@ -523,7 +523,7 @@ export function ReportsPage({ items, query, status, onQuery, onStatus, onOpen, o
   return <section className="panel page-panel reports-page">
     <div className="section-toolbar report-toolbar">
       <div className="search-input"><Search size={17} /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="搜索测试编号、安装包、设备或包名" /></div>
-      <label className="select-shell"><ListFilter size={16} /><select value={status} onChange={(event) => onStatus(event.target.value)}><option value="all">全部状态</option><option value="running">运行中</option><option value="incomplete">未完整结束</option><option value="passed">通过</option><option value="failed">失败</option><option value="stopped">已停止</option></select><ChevronDown size={15} /></label>
+      <label className="select-shell"><ListFilter size={16} /><select value={status} onChange={(event) => onStatus(event.target.value)}><option value="all">全部状态</option><option value="running">运行中</option><option value="completed_with_gaps">完成（有缺口）</option><option value="incomplete">未完整结束</option><option value="passed">通过</option><option value="failed">失败</option><option value="stopped">已停止</option></select><ChevronDown size={15} /></label>
       <button className="secondary-button" type="button" onClick={onRefresh} disabled={refreshing}><RefreshCw size={17} className={refreshing ? "spin" : ""} />刷新报告</button>
     </div>
     {items.length ? <>
@@ -559,6 +559,7 @@ export function ReportTable({ items, onOpen }: { items: Report[]; onOpen: (repor
 }
 
 export function ReportStatus({ status, manualEnd = false }: { status: Report["status"] | TestReport["status"]; manualEnd?: boolean }) {
+  if (status === "completed_with_gaps") return <span className="report-status incomplete"><AlertTriangle size={15} />完成（有缺口）</span>;
   if (manualEnd) return <span className="report-status stopped"><XCircle size={15} />已手动结束</span>;
   if (status === "passed") return <span className="report-status passed"><CheckCircle2 size={15} />通过</span>;
   if (status === "failed") return <span className="report-status failed"><XCircle size={15} />失败</span>;

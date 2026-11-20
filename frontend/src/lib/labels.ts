@@ -77,6 +77,7 @@ export const reportStatusLabels: Record<string, string> = {
   incomplete: "未完成", pending: "等待中",
 };
 Object.assign(reportStatusLabels, {
+  completed_with_gaps: "完成（有缺口）",
   recovering: "恢复中",
   waiting_for_device: "等待设备回连",
   resuming: "继续运行中",

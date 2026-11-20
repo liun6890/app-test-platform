@@ -3479,7 +3479,30 @@ def _job_run_duration_elapsed(job: Mapping[str, Any], grace_seconds: float = 600
         return False
     if started is None or duration_minutes <= 0:
         return False
-    return time.time() >= started + duration_minutes * 60 + grace_seconds
+    try:
+        cycles = max(1, int(job.get("cycles") or 1))
+    except (TypeError, ValueError):
+        cycles = 1
+    planned_seconds = duration_minutes * cycles * 60
+    return time.time() >= started + planned_seconds + grace_seconds
+
+
+def _finalize_expired_recovery_gap(job: Dict[str, Any]) -> bool:
+    """Close an expired recovery gap only after every worker has exited."""
+    if (
+        not _job_run_duration_elapsed(job)
+        or _live_job_processes(job)
+        or _live_resume_claim_serials(job)
+        or _pid_is_alive(job.get("pid"))
+    ):
+        return False
+    job["status"] = "completed_with_gaps"
+    job["phase"] = "completed"
+    job["finishedAt"] = job.get("finishedAt") or utc_now()
+    if job.get("exitCode") is None:
+        job["exitCode"] = 1
+    audit_event("job_finalized_with_gaps", job_id=job.get("id"))
+    return True
 
 
 def _remote_transport_available(serial: str) -> bool:
@@ -4185,6 +4208,7 @@ def _dispatch_persisted_recovery_once(job: Dict[str, Any]) -> bool:
         "awaiting_install",
         "stopping",
         "completed",
+        "completed_with_gaps",
         "failed",
         "stopped",
     }:
@@ -4297,31 +4321,14 @@ def _dispatch_persisted_recovery_once(job: Dict[str, Any]) -> bool:
             # Keep the batch alive while at least one device is inside its
             # reconnect window.  A later refresh will run the same cleanup gate
             # and dispatch the original run id once that serial is back.
-            if _job_run_duration_elapsed(job):
-                job["status"] = "completed_with_gaps"
-                job["phase"] = "completed"
-                job["finishedAt"] = utc_now()
-                if job.get("exitCode") is None:
-                    job["exitCode"] = 1
-                audit_event("job_finalized_with_gaps", job_id=job.get("id"))
-            else:
+            if not _finalize_expired_recovery_gap(job):
                 job["status"] = "waiting_for_device"
                 job["phase"] = "waiting_for_device"
                 job["finishedAt"] = None
             job["evidence"] = _cached_job_evidence(job)
             persist_job(job)
         elif expired_wait or manual_required:
-            if _job_run_duration_elapsed(job):
-                # The planned window is over; waiting for an operator would keep
-                # the job "running" for hours (one overnight run lingered from
-                # 03:40 to 09:35).  Finalize it and keep the partial evidence.
-                job["status"] = "completed_with_gaps"
-                job["phase"] = "completed"
-                job["finishedAt"] = utc_now()
-                if job.get("exitCode") is None:
-                    job["exitCode"] = 1
-                audit_event("job_finalized_with_gaps", job_id=job.get("id"))
-            else:
+            if not _finalize_expired_recovery_gap(job):
                 job["status"] = "needs_manual_resume"
                 job["phase"] = "needs_manual_resume"
                 job["finishedAt"] = None
@@ -5410,7 +5417,7 @@ def stop_job(identifier: str) -> List[Dict[str, Any]]:
         raise ApiError("任务不存在", HTTPStatus.NOT_FOUND)
 
     refresh_job(job)
-    if str(job.get("status") or "") in {"completed", "failed", "stopped"}:
+    if str(job.get("status") or "") in {"completed", "completed_with_gaps", "failed", "stopped"}:
         # A task recorded as terminal can still own a live worker (a lost
         # launch race or a bookkeeping failure).  Answering "stopped" without
         # sending the stop left those devices under pressure with no way to
@@ -7596,6 +7603,8 @@ def _test_report_groups(limit: int = 200) -> List[Dict[str, Any]]:
 
 def _test_status(job_status: str, devices: List[Mapping[str, Any]], missing: int) -> str:
     statuses = [str(item.get("status") or "incomplete") for item in devices]
+    if job_status == "completed_with_gaps":
+        return job_status
     # Preserve the device-state-machine phases in the batch response.  A
     # recovery state is actionable information, not a generic failed result.
     if job_status in {
@@ -7985,7 +7994,11 @@ def delete_test_report(identifier: str) -> Dict[str, Any]:
     disk_status = (
         str(disk_job.get("status") or "") if isinstance(disk_job, Mapping) else ""
     )
-    legacy_artifacts_active = _group_has_active_report_artifact(group)
+    # A finalized gap deliberately retains its device-level recovery evidence.
+    # Only actual owners can keep that terminal batch protected from deletion.
+    legacy_artifacts_active = (
+        disk_status != "completed_with_gaps" and _group_has_active_report_artifact(group)
+    )
     with JOBS_LOCK:
         live_job = JOBS.get(test_id)
         live_status = (
@@ -7997,6 +8010,8 @@ def delete_test_report(identifier: str) -> Dict[str, Any]:
             live_status in ACTIVE_JOB_STATUSES
             or disk_status in ACTIVE_JOB_STATUSES
             or legacy_artifacts_active
+            or _live_job_processes(live_job or job)
+            or _live_resume_claim_serials(live_job or job)
         ):
             raise ApiError("测试仍在运行，停止并完整收尾后才能删除报告", HTTPStatus.CONFLICT)
         if not job_dir.is_dir():
@@ -8931,12 +8946,13 @@ def load_persisted_jobs() -> None:
             persist_job(job)
             continue
 
-        if original_status in {"completed", "failed", "stopped", "stopping"} or whole_job_stop:
+        if original_status in {"completed", "completed_with_gaps", "failed", "stopped", "stopping"} or whole_job_stop:
             # Terminal and explicitly stopped snapshots are metadata only.
             # Device reports can contain an older recovering heartbeat, but
             # that must not override the job-level stop/terminal decision.
             if whole_job_stop and original_status not in {
                 "completed",
+                "completed_with_gaps",
                 "failed",
                 "stopped",
             }:
@@ -9190,6 +9206,22 @@ def load_persisted_jobs() -> None:
                 job["status"] = "needs_manual_resume"
                 job["phase"] = "needs_manual_resume"
                 job["finishedAt"] = None
+            # A persisted manual gate can outlive the planned run window when
+            # the service was down.  Finalize that run during startup so the
+            # historical job does not remain active until the first refresh
+            # or an operator happens to resume it.
+            if (
+                original_status == "needs_manual_resume"
+                and any(
+                    value.get("state") == "needs_manual_resume"
+                    for value in device_states.values()
+                )
+                and not manual_stop
+                and not automatic_serials
+                and not waiting_serials
+                and not pending_manual_request
+            ):
+                _finalize_expired_recovery_gap(job)
             job["evidence"] = _cached_job_evidence(job)
             with JOBS_LOCK:
                 JOBS[job_id] = job

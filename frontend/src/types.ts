@@ -205,7 +205,7 @@ export interface PreflightResult {
   checks: Array<Record<string, unknown>>;
 }
 
-export type TestReportStatus = "running" | "passed" | "failed" | "stopped" | "paused" | "needs_manual_resume" | "recovering" | "waiting_for_device" | "resuming" | "incomplete";
+export type TestReportStatus = "running" | "passed" | "completed_with_gaps" | "failed" | "stopped" | "paused" | "needs_manual_resume" | "recovering" | "waiting_for_device" | "resuming" | "incomplete";
 
 export interface CycleResult {
   cycle: number;

@@ -1187,6 +1187,47 @@ class ResumeSchedulerTests(unittest.TestCase):
                 server.JOBS.clear()
                 server.JOBS.update(previous_jobs)
 
+    def test_startup_finalizes_expired_manual_recovery_without_first_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root, job_dir = self._manual_recovery_job(
+                Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+            )
+            startup_snapshot = json.loads(
+                (job_dir / "job.json").read_text(encoding="utf-8")
+            )
+            startup_snapshot["status"] = "needs_manual_resume"
+            startup_snapshot["phase"] = "needs_manual_resume"
+            (job_dir / "job.json").write_text(
+                json.dumps(startup_snapshot), encoding="utf-8"
+            )
+            previous_jobs = dict(server.JOBS)
+            server.JOBS.clear()
+            try:
+                with (
+                    mock.patch.object(server, "RUN_ROOT", runs_root),
+                    mock.patch.object(server, "_launch_job_cli") as launch,
+                ):
+                    server.load_persisted_jobs()
+                    job = server.JOBS["WEB-resume"]
+
+                self.assertEqual("completed_with_gaps", job["status"])
+                self.assertEqual("completed", job["phase"])
+                self.assertTrue(job["finishedAt"])
+                self.assertEqual(1, job["exitCode"])
+                self.assertEqual("completed_with_gaps", json.loads(
+                    (job_dir / "job.json").read_text(encoding="utf-8")
+                )["status"])
+                summary = server.test_report_summary({
+                    "job": job,
+                    "paths": list((job_dir / "reports").glob("*/report.json")),
+                })
+                self.assertEqual("completed_with_gaps", summary["status"])
+                self.assertEqual("needs_manual_resume", summary["devices"][0]["resumeState"])
+                launch.assert_not_called()
+            finally:
+                server.JOBS.clear()
+                server.JOBS.update(previous_jobs)
+
     def test_manual_recovery_inside_window_stays_actionable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             runs_root, _job_dir = self._manual_recovery_job(
@@ -1212,6 +1253,131 @@ class ResumeSchedulerTests(unittest.TestCase):
             finally:
                 server.JOBS.clear()
                 server.JOBS.update(previous_jobs)
+
+    def test_finalized_gap_stays_terminal_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root, job_dir = self._manual_recovery_job(
+                Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+            )
+            job_path = job_dir / "job.json"
+            snapshot = json.loads(job_path.read_text(encoding="utf-8"))
+            snapshot.update(status="completed_with_gaps", phase="completed",
+                            finishedAt="2026-09-04T01:00:00+00:00", exitCode=1)
+            job_path.write_text(json.dumps(snapshot), encoding="utf-8")
+            with (
+                mock.patch.dict(server.JOBS, {}, clear=True),
+                mock.patch.object(server, "RUN_ROOT", runs_root),
+                mock.patch.object(server, "_launch_job_cli") as launch,
+                mock.patch.object(server, "_hydrate_resume_claims") as hydrate,
+            ):
+                server.load_persisted_jobs()
+                restored = server.JOBS["WEB-resume"]
+                self.assertEqual("completed_with_gaps", restored["status"])
+                self.assertEqual(snapshot["finishedAt"], restored["finishedAt"])
+                hydrate.assert_not_called()
+                launch.assert_not_called()
+
+    def test_startup_keeps_expired_manual_gate_active_while_worker_owns_job(self) -> None:
+        for ownership in ("claim", "legacy_pid"):
+            with self.subTest(ownership=ownership), tempfile.TemporaryDirectory() as temporary:
+                runs_root, job_dir = self._manual_recovery_job(
+                    Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+                )
+                job_path = job_dir / "job.json"
+                snapshot = json.loads(job_path.read_text(encoding="utf-8"))
+                snapshot.update(status="needs_manual_resume", phase="needs_manual_resume",
+                                pid=os.getpid() if ownership == "legacy_pid" else None)
+                job_path.write_text(json.dumps(snapshot), encoding="utf-8")
+                with (
+                    mock.patch.dict(server.JOBS, {}, clear=True),
+                    mock.patch.object(server, "RUN_ROOT", runs_root),
+                    mock.patch.object(server, "_live_resume_claim_serials",
+                                      return_value={"serial-1"} if ownership == "claim" else set()),
+                    mock.patch.object(server, "_launch_job_cli") as launch,
+                ):
+                    server.load_persisted_jobs()
+                    restored = server.JOBS["WEB-resume"]
+                    self.assertIn(restored["status"], server.ACTIVE_JOB_STATUSES)
+                    self.assertIsNone(restored.get("finishedAt"))
+                    launch.assert_not_called()
+
+    def test_expired_manual_gate_does_not_finalize_live_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            _runs_root, job_dir = self._manual_recovery_job(
+                Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+            )
+            job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            process = mock.Mock(spec=server.subprocess.Popen)
+            process.pid = os.getpid()
+            process.poll.return_value = None
+            job.update(jobDir=str(job_dir), configPath=str(job_dir / "config.json"),
+                       reportRoot=str(job_dir / "reports"),
+                       devices=["serial-1", "serial-2"], process=process,
+                       _primaryProcessKey="primary", _processes={"primary": process},
+                       _processDevices={"primary": ["serial-2"]})
+            with mock.patch.object(server, "_launch_job_cli") as launch:
+                server._maybe_dispatch_persisted_recovery(job)
+            self.assertIn(job["status"], server.ACTIVE_JOB_STATUSES)
+            self.assertIsNone(job.get("finishedAt"))
+            launch.assert_not_called()
+
+    def test_stop_of_finalized_gap_does_not_stop_a_reused_device(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            runs_root, job_dir = self._manual_recovery_job(
+                Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+            )
+            with (
+                mock.patch.dict(server.JOBS, {}, clear=True),
+                mock.patch.object(server, "RUN_ROOT", runs_root),
+            ):
+                server.load_persisted_jobs()
+                job = server.JOBS["WEB-resume"]
+                server.refresh_job(job)
+                self.assertEqual("completed_with_gaps", job["status"])
+                report_path = next((job_dir / "reports").glob("*/report.json"))
+                report_before = report_path.read_bytes()
+                with (
+                    mock.patch.object(server.DeviceManager, "get_device_states",
+                                      return_value={"serial-1": {"adb_state": "device"}}),
+                    mock.patch.object(server, "MutexController") as controller,
+                ):
+                    server.stop_job(job["id"])
+                controller.assert_not_called()
+                self.assertEqual("completed_with_gaps", job["status"])
+                self.assertEqual(report_before, report_path.read_bytes())
+
+    def test_gap_report_is_deletable_only_without_live_owners(self) -> None:
+        for ownership in ("none", "process", "claim"):
+            with self.subTest(ownership=ownership), tempfile.TemporaryDirectory() as temporary:
+                runs_root, job_dir = self._manual_recovery_job(
+                    Path(temporary), started_at="2026-09-04T00:00:00+00:00"
+                )
+                job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+                job.update(status="completed_with_gaps", finishedAt=server.utc_now(),
+                           jobDir=str(job_dir), reportRoot=str(job_dir / "reports"))
+                (job_dir / "job.json").write_text(json.dumps(job), encoding="utf-8")
+                if ownership == "process":
+                    process = mock.Mock(spec=server.subprocess.Popen)
+                    process.poll.return_value = None
+                    process.pid = os.getpid()
+                    job["process"] = process
+                group = {"jobDir": job_dir, "job": job,
+                         "paths": list((job_dir / "reports").glob("*/report.json"))}
+                with (
+                    mock.patch.dict(server.JOBS, {job["id"]: job}, clear=True),
+                    mock.patch.object(server, "RUN_ROOT", runs_root),
+                    mock.patch.object(server, "_find_test_report_group", return_value=group),
+                    mock.patch.object(server, "_live_resume_claim_serials",
+                                      return_value={"serial-1"} if ownership == "claim" else set()),
+                ):
+                    if ownership == "none":
+                        self.assertTrue(server.delete_test_report("gap-report")["deleted"])
+                        self.assertFalse(job_dir.exists())
+                    else:
+                        with self.assertRaises(server.ApiError) as raised:
+                            server.delete_test_report("gap-report")
+                        self.assertEqual(409, raised.exception.status)
+                        self.assertTrue(job_dir.is_dir())
 
     def test_explicit_request_dispatches_manual_mode_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3523,6 +3689,14 @@ class JobDurationTests(unittest.TestCase):
 
     def test_run_past_duration_and_grace_is_elapsed(self):
         self.assertTrue(server._job_run_duration_elapsed(self._job(251)))
+
+    def test_run_window_includes_all_configured_cycles(self):
+        job = self._job(80, duration_minutes=60)
+        job["cycles"] = 8
+        self.assertFalse(server._job_run_duration_elapsed(job))
+        self.assertTrue(server._job_run_duration_elapsed({**job, "startedAt": (
+            datetime.now(timezone.utc) - timedelta(minutes=491)
+        ).isoformat()}))
 
     def test_missing_timestamps_are_never_treated_as_elapsed(self):
         self.assertFalse(server._job_run_duration_elapsed({"duration": 240}))

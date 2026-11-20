@@ -10,6 +10,7 @@ let ActiveRunMonitor;
 let Overview;
 let DeviceReportDetail;
 let developerReportText;
+let ReportStatus;
 
 before(async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
@@ -24,12 +25,17 @@ before(async () => {
   const pages = await vite.ssrLoadModule("/src/pages/pages.tsx");
   const runs = await vite.ssrLoadModule("/src/pages/runs.tsx");
   const detail = await vite.ssrLoadModule("/src/pages/report-detail.tsx");
-  ({ Overview } = pages);
+  ({ Overview, ReportStatus } = pages);
   ({ ActiveRunMonitor } = runs);
   ({ DeviceReportDetail, developerReportText } = detail);
 });
 
 after(async () => { await vite?.close(); });
+
+test("a finalized partial report displays its coverage gap", () => {
+  const html = renderToStaticMarkup(createElement(ReportStatus, { status: "completed_with_gaps" }));
+  assert.ok(html.includes("完成（有缺口）"));
+});
 
 const actions = {
   busyAction: null, onStop() {}, onResume() {}, onEnd() {}, onConfirmInstall() {}, onNavigate() {},
