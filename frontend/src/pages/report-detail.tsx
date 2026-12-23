@@ -190,6 +190,15 @@ export function TestReportDialog({ report, onClose, onToast, onResume, onEnd, bu
     }
   }
 
+  async function handleCopyDiagnosticPrompt(prompt: string) {
+    try {
+      await copyToClipboard(prompt);
+      onToast("只读 AI 诊断提示词已复制");
+    } catch (error) {
+      onToast(messageOf(error), "error");
+    }
+  }
+
   async function handleReplay(device: Report, crash: CrashEvidence, startMode: "auto" | "current") {
     if (!device.id || !crash.replay.available) return;
     const anchor = crash.replay.pageAnchor?.activity || crash.replay.pageAnchor?.component || "未记录页面锚点";
@@ -272,14 +281,14 @@ export function TestReportDialog({ report, onClose, onToast, onResume, onEnd, bu
           </button>; })}
         </aside>
         <div className="test-device-detail">
-          {selected ? <DeviceReportDetail device={selected} replaying={replaying} replayResults={replayResults} replayProgress={replayProgress} onCopy={handleCopy} onCopySummary={() => handleCopyDeveloperSummary(selected)} onReplay={handleReplay} onResume={() => onResume(detail.testId, selected.deviceSerial)} onEnd={() => onEnd(detail.testId, selected.deviceSerial)} endBusy={busyAction === `end-${selected.deviceSerial}`} /> : <EmptyState icon={Smartphone} title="没有设备报告" note="该测试未生成设备级报告" />}
+          {selected ? <DeviceReportDetail device={selected} replaying={replaying} replayResults={replayResults} replayProgress={replayProgress} onCopy={handleCopy} onCopyDiagnosticPrompt={handleCopyDiagnosticPrompt} onCopySummary={() => handleCopyDeveloperSummary(selected)} onReplay={handleReplay} onResume={() => onResume(detail.testId, selected.deviceSerial)} onEnd={() => onEnd(detail.testId, selected.deviceSerial)} endBusy={busyAction === `end-${selected.deviceSerial}`} /> : <EmptyState icon={Smartphone} title="没有设备报告" note="该测试未生成设备级报告" />}
         </div>
       </div>}
     </section>
   </div>;
 }
 
-export function DeviceReportDetail({ device, replaying, replayResults, replayProgress, onCopy, onCopySummary, onReplay, onResume, onEnd, endBusy }: { device: Report; replaying: string | null; replayResults: Record<string, ReplayDisplay>; replayProgress: Record<string, ReplayProgress>; onCopy: (device: Report, crash: CrashEvidence) => void; onCopySummary: () => void; onReplay: (device: Report, crash: CrashEvidence, startMode: "auto" | "current") => void; onResume: () => void; onEnd: () => void; endBusy: boolean }) {
+export function DeviceReportDetail({ device, replaying, replayResults, replayProgress, onCopy, onCopyDiagnosticPrompt, onCopySummary, onReplay, onResume, onEnd, endBusy }: { device: Report; replaying: string | null; replayResults: Record<string, ReplayDisplay>; replayProgress: Record<string, ReplayProgress>; onCopy: (device: Report, crash: CrashEvidence) => void; onCopyDiagnosticPrompt: (prompt: string) => void; onCopySummary: () => void; onReplay: (device: Report, crash: CrashEvidence, startMode: "auto" | "current") => void; onResume: () => void; onEnd: () => void; endBusy: boolean }) {
   if (!device.reportAvailable && !device.checkpointAvailable) return <div className="missing-device-report"><FileArchive size={28} /><strong>{device.deviceSerial}</strong><span>{device.manualEnd ? "该设备测试已手动结束，设备已释放。" : device.status === "running" ? "设备任务仍在运行，阶段报告尚未落盘。" : "该设备没有生成可读取的报告，测试流程未完整收尾。"}</span></div>;
   if (!device.reportAvailable && device.checkpointAvailable) {
     const current = device.currentCycle || {};
@@ -359,13 +368,13 @@ export function DeviceReportDetail({ device, replaying, replayResults, replayPro
     </section> : null}
     <section className="device-report-section crash-report-section">
       <div className="device-section-heading"><div><span className="eyebrow">崩溃证据</span><h4>{crashes.length ? `${crashes.length} 类崩溃` : "未检测到崩溃"}</h4></div>{crashes.length > 0 && <span className="crash-review-count"><Bug size={15} />共 {crashes.reduce((sum, item) => sum + item.occurrenceCount, 0)} 次命中</span>}</div>
-      {crashes.length ? crashes.map((crash) => { const replayKey = `${device.id}-${crash.index}`; return <CrashEvidenceView key={replayKey} device={device} crash={crash} replaying={replaying === replayKey} replayProgress={replayProgress[replayKey]} replayResult={replayResults[replayKey]} onCopy={() => onCopy(device, crash)} onReplay={(startMode) => onReplay(device, crash, startMode)} />; }) : <div className="no-crash-state"><CheckCircle2 size={22} /><div><strong>没有崩溃证据</strong><span>该设备报告中未记录目标应用崩溃。</span></div></div>}
+      {crashes.length ? crashes.map((crash) => { const replayKey = `${device.id}-${crash.index}`; return <CrashEvidenceView key={replayKey} device={device} crash={crash} replaying={replaying === replayKey} replayProgress={replayProgress[replayKey]} replayResult={replayResults[replayKey]} onCopy={() => onCopy(device, crash)} onCopyDiagnosticPrompt={() => onCopyDiagnosticPrompt(crash.diagnosticPrompt)} onReplay={(startMode) => onReplay(device, crash, startMode)} />; }) : <div className="no-crash-state"><CheckCircle2 size={22} /><div><strong>没有崩溃证据</strong><span>该设备报告中未记录目标应用崩溃。</span></div></div>}
     </section>
     <section className="device-report-section"><div className="device-section-heading"><div><span className="eyebrow">报告产物</span><h4>文件与证据</h4></div></div><div className="device-artifact-links">{device.artifacts.length ? device.artifacts.map((name) => { const meta = artifactLabels[name] || { title: name, note: "测试产物", icon: FileArchive }; const Icon = meta.icon; const inline = name === "html" || name === "screen_record"; return <a href={api.artifactUrl(device.id, name)} target={inline ? "_blank" : undefined} rel="noreferrer" download={!inline} key={name}><Icon size={17} /><span><strong>{meta.title}</strong><small>{meta.note}</small></span>{inline ? <ExternalLink size={15} /> : <Download size={15} />}</a>; }) : <span className="inline-report-empty">没有可用的报告文件</span>}</div></section>
   </>;
 }
 
-export function CrashEvidenceView({ device, crash, replaying, replayProgress, replayResult, onCopy, onReplay }: { device: Report; crash: CrashEvidence; replaying: boolean; replayProgress?: ReplayProgress; replayResult?: ReplayDisplay; onCopy: () => void; onReplay: (startMode: "auto" | "current") => void }) {
+export function CrashEvidenceView({ device, crash, replaying, replayProgress, replayResult, onCopy, onCopyDiagnosticPrompt, onReplay }: { device: Report; crash: CrashEvidence; replaying: boolean; replayProgress?: ReplayProgress; replayResult?: ReplayDisplay; onCopy: () => void; onCopyDiagnosticPrompt: () => void; onReplay: (startMode: "auto" | "current") => void }) {
   const screenshotUrl = crash.screenshotArtifact ? api.artifactUrl(device.id, crash.screenshotArtifact) : "";
   const automaticReproduced = crash.reproducible || crash.replay.automaticAttempts.some((attempt) => attempt.reproducible);
   const latestReplay = crash.replay.manualAttempts.length ? crash.replay.manualAttempts[crash.replay.manualAttempts.length - 1] : undefined;
@@ -373,8 +382,15 @@ export function CrashEvidenceView({ device, crash, replaying, replayProgress, re
     <div className="crash-evidence-heading"><span className="crash-index"><Bug size={18} /></span><div><strong>{crash.exceptionType}</strong><small>第 {crash.cycle} 轮{crash.phase ? ` · 阶段 ${crash.phase}` : ""} · 命中 {crash.occurrenceCount} 次 · {formatDate(crash.detectedAt, true)}</small></div><span className={`reproducible-state ${automaticReproduced ? "is-yes" : ""}`}>{automaticReproduced ? "已自动复现" : "未自动复现"}</span></div>
     <p className="crash-message">{crash.message || "未记录异常消息"}</p>
     <dl className="crash-facts"><div><dt>崩溃签名</dt><dd>{crash.signature || "未生成"}</dd></div><div><dt>代码位置</dt><dd>{crash.location || crash.source || "未定位"}</dd></div><div><dt>崩溃页面</dt><dd>{crash.pageComponent ? <><strong>{crash.pageType === "app_crash_page" ? "应用崩溃页" : "崩溃现场页面"}</strong><code>{crash.pageComponent}</code></> : "未捕获到页面组件"}</dd></div></dl>
+    {crash.screenRecordingWarning && <p className="replay-unavailable">{crash.screenRecordingWarning}</p>}
     <div className="crash-evidence-actions">
       <button className="secondary-button" type="button" onClick={onCopy} disabled={!crash.copiedInfo && !crash.crashLog && !crash.signature && !crash.pageComponent && !crash.screenshotArtifact}><Copy size={16} />复制崩溃定位信息</button>
+      <button className="secondary-button" type="button" onClick={onCopyDiagnosticPrompt} disabled={!crash.diagnosticPrompt}><Copy size={16} />复制只读 AI 诊断提示词</button>
+      {crash.screenRecordingArtifacts.map((artifact) => {
+        const segment = artifact.match(/_segment_(\d+)$/);
+        return <a className="secondary-button" href={api.artifactUrl(device.id, artifact)} download key={artifact}><Download size={16} />{segment ? `录屏分段 ${Number(segment[1])}` : "崩溃录屏"}</a>;
+      })}
+      {crash.screenRecordingManifest && <a className="secondary-button" href={api.artifactUrl(device.id, crash.screenRecordingManifest)} download><Download size={16} />录屏时间</a>}
       <button className="primary-button replay-button" type="button" onClick={() => onReplay("auto")} disabled={replaying || !crash.replay.available} title={crash.replay.available ? "优先恢复保存的任务栈和崩溃前页面，再回放短尾部" : localizeRuntimeText(crash.replay.reason)}>{replaying ? <LoaderCircle size={16} className="spin" /> : <RotateCcw size={16} />}{replaying ? (replayProgress?.status === "preparing" ? "准备中" : `复现 ${Math.min(replayProgress?.executed || 0, replayProgress?.total || crash.replay.eventCount)} / ${replayProgress?.total || crash.replay.eventCount}`) : "智能复现"}</button>
       <button className="secondary-button replay-button" type="button" onClick={() => onReplay("current")} disabled={replaying || !crash.replay.available} title="先在设备上打开崩溃前页面，再只回放短尾部事件"><Play size={16} />从当前页复现</button>
       {crash.replay.available && <span className="replay-capability">短回放 {crash.replay.eventCount} 个事件{crash.replay.originalEventCount && crash.replay.originalEventCount > crash.replay.eventCount ? `（原始 ${crash.replay.originalEventCount}）` : ""}{crash.replay.windowSeconds ? ` · 最近 ${crash.replay.windowSeconds} 秒` : ""}{crash.replay.pageAnchor?.activity ? ` · 起点 ${crash.replay.pageAnchor.activity}` : ""}{crash.replay.eventSource ? ` · ${crash.replay.eventSource}` : ""}</span>}
@@ -385,7 +401,7 @@ export function CrashEvidenceView({ device, crash, replaying, replayProgress, re
     </div>
     <div className="crash-evidence-content">
       <figure className="crash-screenshot">{screenshotUrl ? <><a href={screenshotUrl} target="_blank" rel="noreferrer"><img src={screenshotUrl} alt={`第 ${crash.cycle} 轮崩溃页面截图`} /><span><ExternalLink size={15} />查看原图</span></a><figcaption><Camera size={14} />{crash.pageType === "app_crash_page" ? "应用崩溃页截图" : "崩溃发生时页面"}</figcaption></> : <div><Camera size={26} /><strong>没有崩溃页面截图</strong><span>该次崩溃未生成有效截图文件</span></div>}</figure>
-      <div className="crash-text-evidence"><div><span>{crash.pageType === "app_crash_page" ? "应用崩溃页复制信息" : "崩溃页面复制信息"}</span><pre>{crash.copiedInfo || crash.copyNote || "本次崩溃页没有返回剪贴板文本，但截图和运行时证据已保存。"}</pre></div><details open><summary>崩溃日志</summary><pre>{crash.crashLog || "未采集到崩溃堆栈"}</pre></details></div>
+      <div className="crash-text-evidence"><div><span>{crash.pageType === "app_crash_page" ? "应用崩溃页复制信息" : "崩溃页面复制信息"}</span><pre>{crash.copiedInfo || crash.copyNote || "本次崩溃页没有返回剪贴板文本，但截图和运行时证据已保存。"}</pre></div><details open><summary>崩溃日志</summary><pre>{crash.crashLog || "未采集到崩溃堆栈"}</pre></details><details><summary>只读 AI 诊断提示词</summary><pre>{crash.diagnosticPrompt}</pre></details></div>
     </div>
   </article>;
 }

@@ -23,6 +23,59 @@ import server
 
 class ServerConfigTests(unittest.TestCase):
 
+    def test_draft_round_trip_preserves_more_than_64_devices_and_workers(self):
+        serials = ["serial-%d" % i for i in range(80)]
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+            server, "DRAFT_PATH", Path(temporary) / "draft.json"
+        ):
+            server.save_draft({"selectedDevices": serials, "config": {"workers": 80}})
+            restored = server.read_draft()
+        self.assertEqual(serials, restored["selectedDevices"])
+        self.assertEqual(80, restored["config"]["workers"])
+
+    def test_draft_preserves_requested_workers_without_a_device_selection(self):
+        draft = server.sanitize_draft({"selectedDevices": [], "config": {"workers": 100}})
+        self.assertEqual(100, draft["config"]["workers"])
+
+    def test_default_config_preserves_requested_workers(self):
+        with mock.patch.object(server, "read_json_file", return_value={
+            "fastbot": {"engine": "fastbot"}, "parallel": {"max_workers": 100},
+        }):
+            self.assertEqual(100, server.default_ui_config()["workers"])
+
+    def test_run_configs_accept_user_selected_concurrency_without_fixed_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk = root / "sample.apk"
+            apk.write_bytes(b"apk")
+            template = {
+                "app": {"package_name": "com.example.sample"},
+                "fastbot": {"engine": "fastbot", "classpath": "/data/local/tmp/monkey.apk",
+                            "main_class": "com.android.commands.monkey.Monkey"},
+            }
+            (root / "template.json").write_text(json.dumps(template), encoding="utf-8")
+            serials = ["serial-%d" % i for i in range(80)]
+            states = {serial: {"adb_state": "device"} for serial in serials}
+            with (
+                mock.patch.object(server, "UPLOAD_ROOT", root),
+                mock.patch.object(server, "CONFIG_ROOT", root),
+                mock.patch.object(server, "apk_package_name", return_value=("com.example.sample", "")),
+                mock.patch.object(server.DeviceManager, "get_device_states", return_value=states),
+            ):
+                for config_file in (None, "template.json"):
+                    payload = {"packageName": "com.example.sample", "apkPath": str(apk), "devices": serials}
+                    if config_file:
+                        payload["configFile"] = config_file
+                    for workers in (10, 40, 100):
+                        with self.subTest(config_file=config_file, workers=workers):
+                            config = server.build_run_config({**payload, "workers": workers}, root / "job")
+                            self.assertEqual(min(workers, len(serials)), config["parallel"]["max_workers"])
+                            self.assertEqual(80, len(config["devices"]))
+                    for workers in (0, -1, 1.5, True):
+                        with self.subTest(config_file=config_file, invalid_workers=workers):
+                            with self.assertRaises(server.ApiError):
+                                server.build_run_config({**payload, "workers": workers}, root / "job")
+
     def test_device_snapshot_marks_dead_fastbot_as_recovering(self) -> None:
         checkpoint = {
             "job_id": "job-1",
@@ -807,6 +860,65 @@ class ServerConfigTests(unittest.TestCase):
         self.assertEqual(["serial-2"], job["installation"]["pendingDevices"])
         self.assertTrue(job["installation"]["devices"]["serial-1"]["installed"])
         persist.assert_called_once()
+
+    def test_manual_install_confirmation_repushes_missing_device_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk = root / "sample.apk"
+            apk.write_bytes(b"apk")
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps({"app": {"apk_path": str(apk)}}), encoding="utf-8"
+            )
+            job = {
+                "id": "WEB-repush",
+                "status": "awaiting_install",
+                "packageName": "com.example.sample",
+                "devices": ["serial-1"],
+                "configPath": str(config_path),
+                "logStream": io.BytesIO(),
+                "installProcesses": {},
+                "installClickers": {},
+                "installation": {
+                    "required": True,
+                    "status": "waiting",
+                    "pendingDevices": ["serial-1"],
+                    "devices": {
+                        "serial-1": {
+                            "serial": "serial-1",
+                            "required": True,
+                            "installed": False,
+                            "status": "waiting",
+                        }
+                    },
+                },
+            }
+            server.JOBS[job["id"]] = job
+            try:
+                with (
+                    mock.patch.object(server, "_package_installed", return_value=False),
+                    mock.patch.object(server, "persist_job"),
+                    mock.patch.object(server, "InstallPromptClicker") as clicker_cls,
+                    mock.patch.object(
+                        server.subprocess, "Popen", return_value=mock.Mock()
+                    ) as popen,
+                ):
+                    with self.assertRaisesRegex(server.ApiError, "已重新推送安装包"):
+                        server.confirm_job_install(job["id"])
+                    self.assertEqual(1, popen.call_count)
+                    self.assertIn("serial-1", job["installProcesses"])
+                    self.assertIn("serial-1", job["installClickers"])
+                    self.assertEqual(
+                        1,
+                        job["installation"]["devices"]["serial-1"]["installRetryCount"],
+                    )
+                    # A second confirmation must not push the APK repeatedly.
+                    with self.assertRaisesRegex(server.ApiError, "尚未检测到 APK 安装完成"):
+                        server.confirm_job_install(job["id"])
+                    self.assertEqual(1, popen.call_count)
+                    clicker_cls.assert_called_once()
+            finally:
+                server.JOBS.pop(job["id"], None)
 
 
 class ResumeSchedulerTests(unittest.TestCase):
@@ -3033,6 +3145,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual("crash-0-crash_page_screenshot", evidence["screenshotArtifact"])
         self.assertTrue(evidence["replay"]["available"])
         self.assertEqual(1, evidence["replay"]["eventCount"])
+        self.assertIn("静态分析", evidence["diagnosticPrompt"])
+        self.assertIn("stack line 1", evidence["diagnosticPrompt"])
+        self.assertIn("不要生成设备自动化操作步骤", evidence["diagnosticPrompt"])
 
     def test_device_detail_exposes_runtime_crash_page_evidence_when_copy_text_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3043,6 +3158,13 @@ class ReportTests(unittest.TestCase):
             screenshot.write_bytes(b"png")
             logcat = evidence_dir / "logcat_tail.log"
             logcat.write_text("FATAL EXCEPTION: main\njava.lang.NullPointerException", encoding="utf-8")
+            recording = evidence_dir / "screen_record_segment_01.mp4"
+            recording.write_bytes(b"complete recording segment")
+            recording_manifest = evidence_dir / "screen_recording.json"
+            warning = "录屏可能未覆盖崩溃画面"
+            recording_manifest.write_text(
+                json.dumps({"warning": warning}), encoding="utf-8"
+            )
             hierarchy = evidence_dir / "ui.xml"
             hierarchy.write_text(
                 """<hierarchy><node text=\"崩溃信息\" content-desc=\"崩溃信息\" />
@@ -3058,7 +3180,10 @@ class ReportTests(unittest.TestCase):
                         "screenshot": str(screenshot),
                         "logcat_tail": str(logcat),
                         "ui_hierarchy": str(hierarchy),
+                        "screen_record_segment_01": str(recording),
+                        "screen_recording_manifest": str(recording_manifest),
                     },
+                    "screen_recording": {"warning": warning},
                     "detection": {"stacktrace": "java.lang.NullPointerException"},
                 },
             }
@@ -3088,6 +3213,14 @@ class ReportTests(unittest.TestCase):
             evidence["pageComponent"],
         )
         self.assertEqual("crash-0-screenshot", evidence["screenshotArtifact"])
+        self.assertEqual(
+            ["crash-0-screen_record_segment_01"],
+            evidence["screenRecordingArtifacts"],
+        )
+        self.assertEqual(warning, evidence["screenRecordingWarning"])
+        self.assertEqual(
+            "crash-0-screen_recording_manifest", evidence["screenRecordingManifest"]
+        )
         self.assertIn("java.lang.NullPointerException: boom", evidence["copiedInfo"])
         self.assertEqual("page_text_fallback", evidence["copyStatus"])
         self.assertIn("NullPointerException", evidence["crashLog"])

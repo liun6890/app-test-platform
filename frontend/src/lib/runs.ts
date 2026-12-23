@@ -1,12 +1,10 @@
 import type { ConfigTemplate, Device, PreflightResult, Run, TestConfig } from "../types";
 
-export const MAX_SAFE_WORKERS = 9;
-
 export function validRunParameters(config: Pick<TestConfig, "duration" | "cycles" | "throttle" | "workers">): boolean {
   return Number.isInteger(config.duration) && config.duration >= 1 && config.duration <= 1440
     && Number.isInteger(config.cycles) && config.cycles >= 1 && config.cycles <= 100
     && Number.isInteger(config.throttle) && config.throttle >= 0 && config.throttle <= 60000
-    && Number.isInteger(config.workers) && config.workers >= 1 && config.workers <= MAX_SAFE_WORKERS;
+    && Number.isInteger(config.workers) && config.workers >= 1;
 }
 
 export function isActiveRun(run: Run): boolean {
@@ -86,6 +84,7 @@ export function configFromTemplate(template: ConfigTemplate, current: TestConfig
     throttle: template.throttle,
     workers: template.workers,
     screenshot: template.screenshot,
+    screenRecording: Boolean(template.screenRecording),
     stallWatchdog: generic ? current.stallWatchdog : template.stallWatchdog,
     stallMode: generic
       ? current.stallMode

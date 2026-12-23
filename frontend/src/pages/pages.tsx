@@ -12,7 +12,7 @@ import { EmptyState, StatusBadge, Toggle } from "../components/common";
 import { formatDate, formatDuration, formatMinutes, localizeRuntimeText, messageOf } from "../lib/format";
 import { phaseLabel, runStatusLabel } from "../lib/labels";
 import { runningDeviceCount, testDiagnosis } from "../lib/diagnosis";
-import { MAX_SAFE_WORKERS, activeTaskDevicesForRun, isActiveRun, runProgress, configFromTemplate, preflightFailureDetails, validRunParameters } from "../lib/runs";
+import { activeTaskDevicesForRun, isActiveRun, runProgress, configFromTemplate, preflightFailureDetails, validRunParameters } from "../lib/runs";
 import type {
   ConfigTemplate, Device, DeviceGroup, DeviceStatus, PreflightResult, Report, Run, TestConfig, TestReport, View,
 } from "../types";
@@ -485,12 +485,12 @@ export function ConfigPage({ config, templates, devices, selectedDevices, prefli
         </div>}
         {tab === "strategy" && <div className="form-section">
           <div className="form-heading"><h2>执行参数</h2><span>每台设备</span></div>
-          <div className="field-grid"><label className="field"><span>单轮时长</span><div className="number-input"><input type="number" min="1" max="1440" value={config.duration} onChange={(event) => update("duration", Number(event.target.value))} /><em>分钟</em></div></label><label className="field"><span>循环轮数</span><div className="number-input"><input type="number" min="1" max="100" value={config.cycles} onChange={(event) => update("cycles", Number(event.target.value))} /><em>轮</em></div></label><label className="field"><span>事件间隔</span><div className="number-input"><input type="number" min="0" max="60000" step="50" value={config.throttle} onChange={(event) => update("throttle", Number(event.target.value))} /><em>毫秒</em></div></label><label className="field"><span>并发设备</span><div className="number-input"><input type="number" min="1" max={MAX_SAFE_WORKERS} value={config.workers} onChange={(event) => update("workers", Math.min(MAX_SAFE_WORKERS, Math.max(1, Number(event.target.value))))} /><em>台</em></div></label></div>
+          <div className="field-grid"><label className="field"><span>单轮时长</span><div className="number-input"><input type="number" min="1" max="1440" value={config.duration} onChange={(event) => update("duration", Number(event.target.value))} /><em>分钟</em></div></label><label className="field"><span>循环轮数</span><div className="number-input"><input type="number" min="1" max="100" value={config.cycles} onChange={(event) => update("cycles", Number(event.target.value))} /><em>轮</em></div></label><label className="field"><span>事件间隔</span><div className="number-input"><input type="number" min="0" max="60000" step="50" value={config.throttle} onChange={(event) => update("throttle", Number(event.target.value))} /><em>毫秒</em></div></label><label className="field"><span>并发设备</span><div className="number-input"><input type="number" min="1" value={config.workers} onChange={(event) => update("workers", Math.max(1, Number(event.target.value)))} /><em>台</em></div></label></div>
           <div className="setting-list compact-settings"><div><span className="setting-icon"><HardDrive size={19} /></span><div><strong>每轮清除应用数据</strong><small>保证轮次之间的数据状态隔离</small></div><Toggle checked={config.clearAppData} onChange={() => update("clearAppData", !config.clearAppData)} label="每轮清除应用数据" /></div><div><span className="setting-icon"><CircleStop size={19} /></span><div><strong>崩溃后停止</strong><small>发现目标应用崩溃后不再执行后续轮次</small></div><Toggle checked={config.stopOnCrash} onChange={() => update("stopOnCrash", !config.stopOnCrash)} label="崩溃后停止" /></div></div>
         </div>}
         {tab === "monitor" && <div className="form-section">
           <div className="form-heading"><h2>证据采集</h2><span>本地报告目录</span></div>
-          <div className="setting-list"><div><span className="setting-icon"><HardDrive size={19} /></span><div><strong>周期截图</strong><small>每 5 秒保存当前设备画面</small></div><Toggle checked={config.screenshot} onChange={() => update("screenshot", !config.screenshot)} label="周期截图" /></div><div><span className="setting-icon"><TerminalSquare size={19} /></span><div><strong>日志与页面证据</strong><small>固定采集系统日志、压测日志和关键截图；录屏已停用</small></div><span className="fixed-off"><CircleStop size={16} />录屏停用</span></div><div><span className="setting-icon"><Activity size={19} /></span><div><strong>卡页监控</strong><small>页面指纹与前台页面联合判断</small></div><Toggle checked={config.stallWatchdog} onChange={() => update("stallWatchdog", !config.stallWatchdog)} label="卡页监控" /></div></div>
+          <div className="setting-list"><div><span className="setting-icon"><MonitorSmartphone size={19} /></span><div><strong>崩溃前录屏</strong><small>环形录制最近几段，崩溃时随报告保存；默认开启</small></div><Toggle checked={config.screenRecording} onChange={() => update("screenRecording", !config.screenRecording)} label="崩溃前录屏" /></div><div><span className="setting-icon"><TerminalSquare size={19} /></span><div><strong>日志与页面证据</strong><small>固定采集系统日志、压测日志和关键截图</small></div><span className="fixed-on"><CheckCircle2 size={16} />固定采集</span></div><div><span className="setting-icon"><Activity size={19} /></span><div><strong>卡页监控</strong><small>页面指纹与前台页面联合判断</small></div><Toggle checked={config.stallWatchdog} onChange={() => update("stallWatchdog", !config.stallWatchdog)} label="卡页监控" /></div></div>
           {config.stallWatchdog && <div className="recovery-mode"><span>命中卡页时</span><div className="segmented-control"><button type="button" className={config.stallMode === "observe" ? "is-active" : ""} onClick={() => update("stallMode", "observe")}>仅记录</button><button type="button" className={config.stallMode === "recover_once" ? "is-active" : ""} onClick={() => update("stallMode", "recover_once")}>恢复一次</button></div></div>}
         </div>}
       </section>
@@ -575,7 +575,12 @@ export const artifactLabels: Record<string, { title: string; note: string; icon:
   html: { title: "report.html", note: "完整可视报告", icon: BarChart3 },
   fastbot: { title: "fastbot.log", note: "智能压测引擎日志", icon: TerminalSquare },
   logcat: { title: "logcat.log", note: "安卓系统日志", icon: TerminalSquare },
-  screen_record: { title: "screen_record.mp4", note: "历史有效录屏（新任务已停用）", icon: MonitorSmartphone },
+  screen_record: { title: "screen_record.mp4", note: "崩溃前分段录屏合并文件", icon: MonitorSmartphone },
+  screen_record_segment_01: { title: "录屏分段 01", note: "崩溃前录屏原始分段", icon: MonitorSmartphone },
+  screen_record_segment_02: { title: "录屏分段 02", note: "崩溃前录屏原始分段", icon: MonitorSmartphone },
+  screen_record_segment_03: { title: "录屏分段 03", note: "崩溃前录屏原始分段", icon: MonitorSmartphone },
+  screen_record_segment_04: { title: "录屏分段 04", note: "崩溃前录屏原始分段", icon: MonitorSmartphone },
+  screen_record_segment_05: { title: "录屏分段 05", note: "崩溃前录屏原始分段", icon: MonitorSmartphone },
   manifest: { title: "artifact_manifest.json", note: "产物校验清单", icon: ShieldCheck },
 };
 

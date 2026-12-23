@@ -26,6 +26,9 @@ class _FakeStateManager:
     def get_device(self):
         return self.device
 
+    def configure_input_safety(self, config):
+        self.input_safety_config = dict(config.get("input_safety") or {})
+
     def install_app(self, _path):
         return True
 

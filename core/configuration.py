@@ -15,10 +15,6 @@ from .fastbot_assets import normalize_runtime_options, runtime_asset_md5, runtim
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.json"
-# A Fastbot worker owns several ADB transports and native processes. Keep the
-# host-side concurrency bounded while allowing the supported nine-device rig
-# to run all devices at the same time.
-MAX_SAFE_WORKERS = 9
 _PACKAGE_PATTERN = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+")
 _URL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _SENSITIVE_KEYS = {"password", "secret", "token", "access_key", "api_key"}
@@ -285,10 +281,30 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
         config.setdefault("screen_recording", {}), "screen_recording"
     )
     if _boolean(screen_recording, "enabled", False):
-        raise ConfigurationError(
-            "screen_recording.enabled must remain false because screen recording "
-            "is disabled"
+        segment_seconds = _integer(
+            screen_recording, "segment_seconds", 15, 10
         )
+        if segment_seconds > 60:
+            raise ConfigurationError(
+                "screen_recording.segment_seconds must be less than or equal to 60"
+            )
+        keep_segments = _integer(screen_recording, "keep_segments", 3, 2)
+        if keep_segments > 5:
+            raise ConfigurationError(
+                "screen_recording.keep_segments must be less than or equal to 5"
+            )
+        bitrate = _integer(screen_recording, "bitrate", 4, 1)
+        if bitrate > 8:
+            raise ConfigurationError(
+                "screen_recording.bitrate must be less than or equal to 8 Mbps"
+            )
+        post_crash_seconds = _number(
+            screen_recording, "post_crash_seconds", 6.0, 5.0
+        )
+        if post_crash_seconds > 8.0:
+            raise ConfigurationError(
+                "screen_recording.post_crash_seconds must be less than or equal to 8"
+            )
 
     stall_watchdog = _mapping(
         config.setdefault("stall_watchdog", {}), "stall_watchdog"
@@ -356,9 +372,7 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     resolve_project_path(paths["reports_dir"])
 
     parallel = _mapping(config.setdefault("parallel", {}), "parallel")
-    parallel["max_workers"] = min(
-        MAX_SAFE_WORKERS, _integer(parallel, "max_workers", 4, 1)
-    )
+    parallel["max_workers"] = _integer(parallel, "max_workers", 4, 1)
 
     resume = _mapping(config.setdefault("resume", {}), "resume")
     _boolean(resume, "enabled", True)

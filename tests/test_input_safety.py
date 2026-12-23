@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from core.executor import TestExecutor as Executor
 from core.input_safety import hide_input_method, parse_input_method_state, touch_path_is_owned
+from core.input_safety import ensure_default_input_method, read_default_input_method
 from core.input_safety import InputRecoveryRequired
 from core.state_manager import StateManager
 
@@ -223,6 +224,74 @@ class InputSafetyTests(unittest.TestCase):
 
         self.assertTrue(hide_input_method(run, timeout=1.0, can_dismiss=lambda: True))
         self.assertEqual(1, calls.count(["shell", "input", "keyevent", "BACK"]))
+
+
+class DefaultInputMethodTests(unittest.TestCase):
+    PANDA = "com.android.xwkeyboard/.XwIME"
+
+    def _runner(self, current, *, fail_on=None):
+        state = {"ime": current}
+        calls = []
+
+        def run(arguments, timeout=None):
+            calls.append(list(arguments))
+            if fail_on and fail_on in arguments:
+                return subprocess.CompletedProcess(arguments, 1, "", "command failed")
+            if arguments[:2] == ["shell", "settings"]:
+                return subprocess.CompletedProcess(arguments, 0, state["ime"] + "\n", "")
+            if arguments[:2] == ["shell", "ime"]:
+                if arguments[2] == "set":
+                    state["ime"] = arguments[3]
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+            return subprocess.CompletedProcess(arguments, 1, "", "unexpected command")
+
+        return run, calls, state
+
+    def test_switch_is_applied_when_device_uses_another_ime(self):
+        run, calls, state = self._runner("com.vivo.ai.ime.nex/com.vivo.ai.ime.main.IMEService")
+        report = ensure_default_input_method(run, self.PANDA)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["switched"])
+        self.assertEqual(self.PANDA, state["ime"])
+        self.assertEqual(self.PANDA, report["after"])
+        self.assertIn(["shell", "ime", "enable", self.PANDA], calls)
+        self.assertIn(["shell", "ime", "set", self.PANDA], calls)
+
+    def test_matching_ime_needs_no_command_but_the_read(self):
+        run, calls, _ = self._runner(self.PANDA)
+        report = ensure_default_input_method(run, self.PANDA)
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["switched"])
+        self.assertEqual([["shell", "settings", "get", "secure", "default_input_method"]], calls)
+
+    def test_unset_setting_reads_as_empty(self):
+        run, _, _ = self._runner("null")
+        self.assertEqual("", read_default_input_method(run))
+
+    def test_failed_ime_command_is_reported_not_raised(self):
+        run, _, _ = self._runner("com.baidu.input/.ImeService", fail_on="ime")
+        report = ensure_default_input_method(run, self.PANDA)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["switched"])
+        self.assertIn("command failed", report["error"])
+
+    def test_switch_that_does_not_stick_is_reported(self):
+        state = {"ime": "com.baidu.input/.ImeService"}
+
+        def run(arguments, timeout=None):
+            if arguments[:2] == ["shell", "settings"]:
+                return subprocess.CompletedProcess(arguments, 0, state["ime"] + "\n", "")
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        report = ensure_default_input_method(run, self.PANDA)
+        self.assertFalse(report["ok"])
+        self.assertIn("default IME is", report["error"])
+
+    def test_empty_configuration_skips_every_adb_call(self):
+        run, calls, _ = self._runner("anything")
+        report = ensure_default_input_method(run, "")
+        self.assertTrue(report["ok"])
+        self.assertEqual([], calls)
 
 
 if __name__ == "__main__":

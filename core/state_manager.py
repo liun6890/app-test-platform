@@ -193,6 +193,7 @@ class StateManager:
         self.last_navigation_error: Optional[str] = None
         self.last_reset_error: Optional[str] = None
         self._input_safety: Dict[str, Any] = {}
+        self._default_ime: str = ""
         self.input_recovery_required = False
         self.d = self._connect_with_retry()
 
@@ -276,6 +277,10 @@ class StateManager:
                     self.device_serial,
                     self.package_name,
                 )
+            # Re-pin the test keyboard on every reset: a disguised shell can
+            # replace the default IME while it runs, and the switch must land
+            # before the app takes the foreground again.
+            self.ensure_default_input_method()
             if self._start_target_app(
                 # Oplus devices were already stopped through direct ADB above.
                 # Avoid a second lifecycle command during a USB re-enumeration.
@@ -2334,7 +2339,45 @@ class StateManager:
 
     def configure_input_safety(self, config: Dict[str, Any]) -> None:
         self._input_safety = input_safety_options(config)
+        self._default_ime = str(self._input_safety.get("default_ime") or "").strip()
         self.input_recovery_required = False
+
+    def default_input_method_state(self) -> Dict[str, Any]:
+        """Report the pinned test keyboard without changing it."""
+        from .input_safety import read_default_input_method
+        return {
+            "configured": self._default_ime,
+            "current": read_default_input_method(self._run_direct_adb),
+        }
+
+    def ensure_default_input_method(self) -> Dict[str, Any]:
+        """Switch the device to the configured test keyboard before a launch.
+
+        A disguised player shell can replace the default IME at runtime, so the
+        switch is re-applied on every reset instead of only once per run.
+        """
+        from .input_safety import ensure_default_input_method as _ensure
+        ime = str(getattr(self, "_default_ime", "") or "").strip()
+        if not ime:
+            return {"configured": "", "ok": True, "switched": False}
+        try:
+            report = _ensure(self._run_direct_adb, ime)
+        except Exception as exc:  # never let the keyboard block a legitimate run
+            report = {
+                "configured": ime, "ok": False, "switched": False,
+                "error": str(exc),
+            }
+        if report.get("switched"):
+            logger.info(
+                "Switched default IME on %s: %s -> %s",
+                self.device_serial, report.get("before") or "unknown", report.get("after"),
+            )
+        elif not report.get("ok"):
+            logger.warning(
+                "Default IME could not be pinned on %s: %s",
+                self.device_serial, report.get("error") or "unknown error",
+            )
+        return report
 
     def input_method_state(self) -> Dict[str, Any]:
         """Expose only passive diagnostics; callers must not tap the IME."""

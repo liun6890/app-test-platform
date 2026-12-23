@@ -89,6 +89,7 @@ export interface TestConfig {
   throttle: number;
   workers: number;
   screenshot: boolean;
+  screenRecording: boolean;
   stallWatchdog: boolean;
   stallMode: "observe" | "recover_once";
   clearAppData: boolean;
@@ -180,6 +181,7 @@ export interface ConfigTemplate {
   throttle: number;
   workers: number;
   screenshot: boolean;
+  screenRecording: boolean;
   stallWatchdog: boolean;
   stallMode: "observe" | "recover_once" | "recover";
   clearAppData: boolean;
@@ -314,6 +316,7 @@ export interface CrashEvidence {
   signature: string;
   occurrenceCount: number;
   occurrences: Array<Record<string, unknown>>;
+  diagnosticPrompt: string;
   crashLog: string;
   copiedInfo: string;
   pageComponent: string;
@@ -322,6 +325,9 @@ export interface CrashEvidence {
   copyStatus: string;
   copyNote: string;
   screenshotArtifact: string | null;
+  screenRecordingArtifacts: string[];
+  screenRecordingWarning?: string;
+  screenRecordingManifest?: string | null;
   reproducible: boolean;
   replay: {
     available: boolean;

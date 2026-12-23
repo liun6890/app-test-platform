@@ -55,7 +55,7 @@ def _path_is_within(candidate: Path, root: Path) -> bool:
         return False
 
 
-def _draft_integer(value: Any, minimum: int, maximum: int) -> Optional[int]:
+def _draft_integer(value: Any, minimum: int, maximum: Optional[int] = None) -> Optional[int]:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if minimum <= value <= maximum else None
+    return value if value >= minimum and (maximum is None or value <= maximum) else None

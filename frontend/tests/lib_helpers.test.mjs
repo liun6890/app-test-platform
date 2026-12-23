@@ -83,6 +83,7 @@ test("parameter validation rejects out-of-range values", () => {
   const base = { duration: 60, cycles: 2, throttle: 250, workers: 2 };
   assert.equal(runs.validRunParameters(base), true);
   assert.equal(runs.validRunParameters({ ...base, duration: 0 }), false);
-  assert.equal(runs.validRunParameters({ ...base, workers: 10 }), false);
+  assert.equal(runs.validRunParameters({ ...base, workers: 10 }), true);
+  assert.equal(runs.validRunParameters({ ...base, workers: 0 }), false);
   assert.equal(runs.validRunParameters({ ...base, duration: 1.5 }), false);
 });

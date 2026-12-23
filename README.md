@@ -182,7 +182,7 @@ python cli.py cleanup --max-age-days 7 --max-total-gb 50
 |---|---|---|
 | `app` | `package_name`、`apk_path` | 被测包名与 APK 路径（控制台运行时由上传结果覆盖） |
 | `test` | `fastbot_duration_minutes`、`max_cycles`、`fastbot_throttle_ms`、`stop_on_crash`、`clear_app_data_each_cycle` | 压测时长、轮数、操作间隔、崩溃是否停、每轮是否清数据 |
-| `parallel` | `max_workers` | 并行设备数（上限 32，建议 ≤ 8） |
+| `parallel` | `max_workers` | 并行设备数（正整数，无固定上限，由操作者自行设置） |
 | `resume` | `max_attempts`、`checkpoint_interval_seconds`、`wait_for_device_seconds` | 恢复重试次数、检查点间隔、等待设备回连时间 |
 | `screenshot` | `enabled`、`interval_seconds` | 过程截图存盘（关闭后仍保留卡页采样与失败证据） |
 | `stall_watchdog` | `enabled`、`mode`、`sample_interval_seconds`、`unchanged_seconds`、`max_recoveries_per_cycle` | 卡页检测：默认 30 秒采样、300 秒无变化判卡、每轮最多恢复 1 次 |

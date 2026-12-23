@@ -16,12 +16,12 @@ ANCHOR_SCAN_BYTES = 8 * 1024 * 1024
 
 _CURRENT_ACTIVITY_RE = re.compile(
     r"//\s*current\s+activity\s+is\s+"
-    r"(?P<activity>[A-Za-z_$][A-Za-z0-9_.$]*)",
+    r"(?P<activity>[A-Za-z_$][A-Za-z0-9_.$]*(?:/(?:[A-Za-z_$]|\.)[A-Za-z0-9_.$]*)?)",
     re.IGNORECASE,
 )
 _TOP_ACTIVITY_RE = re.compile(
     r"//\s*the\s+top\s+activity\s+is\s+"
-    r"(?P<activity>[A-Za-z_$][A-Za-z0-9_.$]*)",
+    r"(?P<activity>[A-Za-z_$][A-Za-z0-9_.$]*(?:/(?:[A-Za-z_$]|\.)[A-Za-z0-9_.$]*)?)",
     re.IGNORECASE,
 )
 
@@ -253,6 +253,39 @@ def _activity_before_offset(
     return None
 
 
+def _activity_for_first_event(
+    all_events: Sequence[Mapping[str, Any]],
+    selected_start: int,
+    selected_events: Sequence[Mapping[str, Any]],
+    package_name: str,
+    log_path: Optional[Path],
+) -> Optional[Dict[str, Any]]:
+    """Use a detailed Fastbot Activity for the first retained action when available."""
+    anchor = _activity_from_events(all_events, selected_start, package_name)
+    if not selected_events:
+        return anchor
+
+    first_event = selected_events[0]
+    logged_anchor = _activity_before_offset(
+        log_path, first_event.get("log_offset"), package_name
+    )
+    if logged_anchor is None:
+        return anchor
+
+    logged_activity = str(logged_anchor.get("activity") or "").strip()
+    if logged_activity and logged_activity != package_name:
+        logged_anchor["observed_at"] = first_event.get("timestamp")
+        logged_anchor["event_id"] = first_event.get("event_id")
+        return logged_anchor
+
+    if anchor is not None:
+        return anchor
+
+    logged_anchor["observed_at"] = first_event.get("timestamp")
+    logged_anchor["event_id"] = first_event.get("event_id")
+    return logged_anchor
+
+
 def _context_number(value: Any) -> Optional[int]:
     if value is None:
         return None
@@ -408,13 +441,13 @@ def build_replay_trajectory(
             # retained gesture was recorded on a nested Activity. Derive the
             # anchor from the retained structured events so current-page replay
             # starts on the page that actually owns the crash tail.
-            anchor = _activity_from_events(raw_events, selected_start, target_package)
-            if anchor is None and isinstance(events[0], Mapping):
-                anchor = _activity_before_offset(
-                    pressure_log_path,
-                    events[0].get("log_offset"),
-                    target_package,
-                )
+            anchor = _activity_for_first_event(
+                raw_events,
+                selected_start,
+                events,
+                target_package,
+                pressure_log_path,
+            )
             if anchor is not None:
                 plan["page_anchor"] = anchor
         # The caller's options win over a cached plan: the stored trajectory
@@ -492,14 +525,13 @@ def build_replay_trajectory(
     target_package = str(
         package_name or trajectory.get("package_name") or ""
     ).strip()
-    anchor = _activity_from_events(contextual_events, selected_start, target_package)
-    if anchor is None and selected:
-        anchor = _activity_before_offset(
-            pressure_log_path, selected[0].get("log_offset"), target_package
-        )
-        if anchor is not None:
-            anchor["observed_at"] = selected[0].get("timestamp")
-            anchor["event_id"] = selected[0].get("event_id")
+    anchor = _activity_for_first_event(
+        contextual_events,
+        selected_start,
+        selected,
+        target_package,
+        pressure_log_path,
+    )
 
     first_at = str(selected[0].get("timestamp") or "") if selected else ""
     last_at = str(selected[-1].get("timestamp") or "") if selected else ""

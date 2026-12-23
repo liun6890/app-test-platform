@@ -45,20 +45,25 @@
         "reinstall_on_resume": false
     },
     "input_safety": {
-        "enabled": false
+        "enabled": false,
+        "default_ime": "com.android.xwkeyboard/.XwIME",
+        "require_ime": false
     },
     "screenshot": {
         "enabled": false,
         "interval_seconds": 5
     },
     "screen_recording": {
-        "enabled": false
+        "enabled": true,
+        "segment_seconds": 15,
+        "keep_segments": 3,
+        "bitrate": 4
     },
     "stall_watchdog": {
         "enabled": true,
         "mode": "recover_once",
         "sample_interval_seconds": 30,
-        "unchanged_seconds": 300,
+        "unchanged_seconds": 120,
         "startup_grace_seconds": 30,
         "max_hash_distance": 6,
         "max_recoveries_per_cycle": 1

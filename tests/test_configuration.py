@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from core.configuration import (
     ConfigurationError,
-    MAX_SAFE_WORKERS,
     PROJECT_ROOT,
     load_config,
     require_local_apk,
@@ -134,13 +133,21 @@ class ConfigurationTests(unittest.TestCase):
                     self._load_mapping(config)
 
 
-    def test_parallel_workers_are_bounded_for_host_stability(self):
-        config = self._base_config()
-        config["parallel"] = {"max_workers": 9}
+    def test_parallel_workers_preserve_the_requested_positive_integer(self):
+        for workers in (1, 10, 40, 100):
+            with self.subTest(workers=workers):
+                config = self._base_config()
+                config["parallel"] = {"max_workers": workers}
+                loaded = self._load_mapping(config)
+                self.assertEqual(workers, loaded["parallel"]["max_workers"])
 
-        loaded = self._load_mapping(config)
-
-        self.assertEqual(MAX_SAFE_WORKERS, loaded["parallel"]["max_workers"])
+    def test_parallel_workers_reject_invalid_counts(self):
+        for workers in (0, -1, 1.5, True, "40"):
+            with self.subTest(workers=workers):
+                config = self._base_config()
+                config["parallel"] = {"max_workers": workers}
+                with self.assertRaises(ConfigurationError):
+                    self._load_mapping(config)
 
 
 
@@ -387,18 +394,64 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 load_config(str(config_path))
 
-    def test_screen_recording_cannot_be_enabled(self):
+    def test_screen_recording_enabled_accepts_bounded_options(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             apk = directory / "target.apk"
             apk.write_bytes(b"offline fixture")
             config_path = self._write_config(directory, "target.apk")
             data = json.loads(config_path.read_text(encoding="utf-8"))
-            data["screen_recording"] = {"enabled": True}
+            data["screen_recording"] = {
+                "enabled": True,
+                "segment_seconds": 15,
+                "keep_segments": 3,
+                "bitrate": 4,
+            }
             config_path.write_text(json.dumps(data), encoding="utf-8")
 
-            with self.assertRaisesRegex(ConfigurationError, "disabled"):
-                load_config(str(config_path))
+            config = load_config(str(config_path))
+
+        self.assertEqual(
+            {
+                "enabled": True,
+                "segment_seconds": 15,
+                "keep_segments": 3,
+                "bitrate": 4,
+                "post_crash_seconds": 6.0,
+            },
+            config["screen_recording"],
+        )
+
+    def test_screen_recording_rejects_values_outside_supported_ranges(self):
+        invalid_options = (
+            ("segment_seconds", 9),
+            ("segment_seconds", 61),
+            ("keep_segments", 1),
+            ("keep_segments", 6),
+            ("bitrate", 0),
+            ("bitrate", 9),
+            ("post_crash_seconds", 4.9),
+            ("post_crash_seconds", 8.1),
+        )
+        for key, value in invalid_options:
+            with self.subTest(key=key, value=value):
+                with tempfile.TemporaryDirectory() as temporary:
+                    directory = Path(temporary)
+                    apk = directory / "target.apk"
+                    apk.write_bytes(b"offline fixture")
+                    config_path = self._write_config(directory, "target.apk")
+                    data = json.loads(config_path.read_text(encoding="utf-8"))
+                    data["screen_recording"] = {
+                        "enabled": True,
+                        "segment_seconds": 15,
+                        "keep_segments": 3,
+                        "bitrate": 4,
+                        key: value,
+                    }
+                    config_path.write_text(json.dumps(data), encoding="utf-8")
+
+                    with self.assertRaises(ConfigurationError):
+                        load_config(str(config_path))
 
     def test_stall_watchdog_requires_three_samples(self):
         with tempfile.TemporaryDirectory() as temporary:

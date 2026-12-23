@@ -26,7 +26,6 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 try:  # Support both ``python main.py`` and ``python -m app_press_test.main``.
     from .core.configuration import (
         ConfigurationError,
-        MAX_SAFE_WORKERS,
         load_config,
         reportable_config,
         require_local_apk,
@@ -66,7 +65,6 @@ try:  # Support both ``python main.py`` and ``python -m app_press_test.main``.
 except ImportError:  # pragma: no cover - exercised by direct script execution
     from core.configuration import (  # type: ignore
         ConfigurationError,
-        MAX_SAFE_WORKERS,
         load_config,
         reportable_config,
         require_local_apk,
@@ -132,10 +130,6 @@ _WAIT_PHASE_DEADLINE = "phase_deadline"
 _WAIT_PROCESS_EXIT = "app_process_exit"
 _WAIT_DEVICE_DISCONNECTED = "device_disconnected"
 _MAX_REPLAY_EVENTS = 20000
-# Each worker owns a Fastbot process, a screenshot collector, a logcat pipe,
-# and a uiautomator2 connection. Keep the scheduler bounded at the supported
-# nine-device rig limit so all selected devices can run in parallel.
-_MAX_DEVICE_WORKERS = MAX_SAFE_WORKERS
 _WORKER_SHUTDOWN_GRACE_SECONDS = 8.0
 _WORKER_JOIN_TIMEOUT_SECONDS = 5.0
 # The remote cleanup path includes several bounded ADB probes (Fastbot PID,
@@ -2275,6 +2269,57 @@ def _is_app_crash_page_component(
     return activity.endswith(".AhzyCrashActivity")
 
 
+def _wait_for_post_crash_recording(
+    executor: TestExecutor,
+    package_name: str,
+    max_seconds: float,
+    cancel_event: Any = None,
+    crash_component: Optional[str] = None,
+) -> None:
+    """Keep recording through a crash page or a short tail after it clears."""
+    probe = getattr(executor, "_foreground_component_probe", None)
+    deadline = time.monotonic() + min(8.0, max(5.0, max_seconds))
+    stop_at = deadline
+    crash_page_seen = bool(crash_component)
+    while True:
+        if (
+            (cancel_event is not None and cancel_event.is_set())
+            or getattr(executor, "pressure_stop_reason", None) in {"manual", _WAIT_MANUAL_STOP}
+            or _pressure_stop_intent_reason(executor) == _WAIT_MANUAL_STOP
+        ):
+            return
+        now = time.monotonic()
+        remaining = stop_at - now
+        if remaining <= 0:
+            return
+        if callable(probe) and remaining >= 0.1:
+            try:
+                component = probe(min(0.5, remaining))
+            except Exception:
+                logger.debug("Post-crash foreground probe failed", exc_info=True)
+                component = None
+            package, separator, activity = str(component or "").partition("/")
+            if separator and activity:
+                activity_name = activity.rsplit(".", 1)[-1].lower()
+                if _is_app_crash_page_component(component, package_name):
+                    crash_page_seen = True
+                app_recovered = (
+                    package == package_name
+                    and (activity_name == "mainactivity" or activity_name.startswith("splash"))
+                    and crash_page_seen
+                )
+                launcher_visible = (
+                    package in StateManager.LAUNCHER_PACKAGES or package == "com.bbk.launcher2"
+                )
+                if launcher_visible or app_recovered:
+                    stop_at = min(stop_at, time.monotonic() + 1.5)
+                else:
+                    stop_at = deadline
+        delay = min(stop_at, now + 0.5) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
 def _detect_app_crash_page_in_pressure_log(
     content: str,
     package_name: str,
@@ -2776,6 +2821,49 @@ def _capture_runtime_failure_evidence(
         except Exception as exc:
             evidence["errors"].append("process diagnostics: %s" % exc)
             logger.warning("Unable to capture process diagnostics", exc_info=True)
+        persist_manifest()
+
+    screen_recording_capture = getattr(
+        executor, "collect_screen_recording_evidence", None
+    )
+    if callable(screen_recording_capture):
+        try:
+            # If recovery continues pressure, the next phase starts recording
+            # after the app and UI control have been restored.
+            detected_at = (
+                trajectory.get("screen_recording_detected_at") or detection.get("detected_at")
+            )
+            recording_context = (
+                {"detected_at": str(detected_at)}
+                if stop_reason == _WAIT_CRASH and detected_at
+                else {}
+            )
+            try:
+                screen_recording_artifacts = screen_recording_capture(
+                    str(directory / "screen_recording"), **recording_context
+                )
+            except TypeError as exc:
+                if not recording_context or "unexpected keyword argument 'detected_at'" not in str(exc):
+                    raise
+                screen_recording_artifacts = screen_recording_capture(
+                    str(directory / "screen_recording")
+                )
+            if isinstance(screen_recording_artifacts, Mapping):
+                evidence["artifacts"].update(
+                    {
+                        str(name): str(value)
+                        for name, value in screen_recording_artifacts.items()
+                        if isinstance(value, (str, Path))
+                    }
+                )
+                recording_manifest = evidence["artifacts"].get("screen_recording_manifest")
+                if recording_manifest:
+                    metadata = read_checkpoint_json(Path(recording_manifest))
+                    if isinstance(metadata, Mapping):
+                        evidence["screen_recording"] = dict(metadata)
+        except Exception as exc:
+            evidence["errors"].append("screen recording: %s" % exc)
+            logger.warning("Unable to collect crash screen recording", exc_info=True)
         persist_manifest()
 
     acquired = False
@@ -4631,6 +4719,7 @@ def _run_fastbot_phase_once(
     log_process = None
     screenshot_event = None
     fastbot_process = None
+    screen_recording_started = False
     acquired = False
     stopped_on_crash = False
     stopped_on_process_exit = False
@@ -4678,11 +4767,71 @@ def _run_fastbot_phase_once(
         if value and value not in collection_warnings:
             collection_warnings.append(value)
 
+    def stop_screen_recording() -> None:
+        nonlocal screen_recording_started
+        if not screen_recording_started:
+            return
+        screen_recording_started = False
+        stopper = getattr(executor, "stop_screen_recording_ring", None)
+        if callable(stopper):
+            try:
+                stopper()
+            except Exception as exc:
+                record_collection_warning("screen recording cleanup: %s" % exc)
+                logger.warning("Unable to stop screen recording", exc_info=True)
+
+    def stop_recording_after_crash(detection: Any) -> None:
+        if not screen_recording_started:
+            return
+        detected_at = detection.get("detected_at") if isinstance(detection, Mapping) else None
+        trajectory["screen_recording_detected_at"] = (
+            detected_at or datetime.now(timezone.utc).isoformat()
+        )
+        _wait_for_post_crash_recording(
+            executor, state_manager.package_name,
+            float(screen_recording_config.get("post_crash_seconds", 6.0)),
+            cancel_event,
+            detection.get("component") if isinstance(detection, Mapping) else None,
+        )
+        stop_screen_recording()
+
+    def scan_pressure_log_for_crash_page() -> Optional[Dict[str, Any]]:
+        return _scan_log_for_detection(
+            pressure_log_path,
+            pressure_log_offset,
+            lambda content: _detect_app_crash_page_in_pressure_log(
+                content, state_manager.package_name, live_crash_handler
+            ),
+        )
+
     try:
         if not mutex.acquire("fastbot", device):
             raise RuntimeError("Fastbot could not acquire exclusive device control")
         acquired = True
         log_process = executor.start_logcat_collection(str(log_path))
+        screen_recording_config = config.get("screen_recording", {})
+        screen_recording_starter = getattr(
+            executor, "start_screen_recording_ring", None
+        )
+        if (
+            isinstance(screen_recording_config, Mapping)
+            and screen_recording_config.get("enabled") is True
+            and callable(screen_recording_starter)
+        ):
+            try:
+                screen_recording_started = bool(
+                    screen_recording_starter(
+                        str(report_dir / "screen_recording_buffer"),
+                        screen_recording_config,
+                    )
+                )
+            except Exception as exc:
+                record_collection_warning(
+                    "screen recording could not start: %s" % exc
+                )
+                logger.warning(
+                    "Unable to start screen-recording ring buffer", exc_info=True
+                )
         capture_offset_reader = getattr(executor, "get_logcat_capture_offset", None)
         if callable(capture_offset_reader):
             try:
@@ -4791,9 +4940,10 @@ def _run_fastbot_phase_once(
             wait_outcome == _WAIT_FOREGROUND_RECOVERY
         )
         if stopped_on_crash:
-            # The live monitor already stopped the input engine.  Give logcat
-            # one moment to flush the failure block before we collect artifacts.
-            time.sleep(1)
+            if wait_outcome != _WAIT_CRASH or not screen_recording_started:
+                stop_screen_recording()
+                # Let logcat flush while recording is disabled or this was a process exit.
+                time.sleep(1)
             fastbot_stop_verified = _pressure_stop_verified(executor, True)
             fastbot_clean = fastbot_stop_verified
         elif stopped_on_device_disconnect:
@@ -4866,6 +5016,11 @@ def _run_fastbot_phase_once(
                 max(0.0, time.monotonic() - engine_started_clock), 3
             )
         fastbot_process = None
+        if wait_outcome == _WAIT_CRASH:
+            stop_recording_after_crash(
+                getattr(executor, "app_crash_page_detection", None)
+                or getattr(executor, "app_crash_detection", None)
+            )
         foreground_restore_failed = bool(
             getattr(executor, "foreground_restore_failed", False)
         )
@@ -4940,6 +5095,22 @@ def _run_fastbot_phase_once(
                     raise PressureEngineError(
                         "Fastbot exited with an error%s" % detail
                     )
+        final_page_detection = None
+        if (
+            screen_recording_started
+            and wait_outcome in {_WAIT_COMPLETED, _WAIT_PHASE_DEADLINE}
+            and getattr(executor, "pressure_stop_reason", None) not in {"manual", _WAIT_MANUAL_STOP}
+        ):
+            final_page_detection = scan_pressure_log_for_crash_page()
+            page = getattr(executor, "app_crash_page_detection", None) or final_page_detection
+            crash = _detect_live_crash_details(live_crash_handler, log_path, log_offset)
+            if isinstance(page, Mapping):
+                trajectory["app_crash_page"] = dict(page)
+            if isinstance(crash, Mapping):
+                trajectory["app_crash"] = dict(crash)
+            if isinstance(page, Mapping) or isinstance(crash, Mapping):
+                stopped_on_crash = True
+                stop_recording_after_crash(page or crash)
         if screenshot_event is not None:
             try:
                 collector_stopped = executor.stop_screenshot_collection(screenshot_event)
@@ -4987,6 +5158,7 @@ def _run_fastbot_phase_once(
                     raise RuntimeError("Screenshot collector did not stop cleanly")
             else:
                 screenshot_event = None
+        stop_screen_recording()
         if log_process is not None:
             executor.stop_logcat_collection(log_process)
             log_process = None
@@ -5112,13 +5284,7 @@ def _run_fastbot_phase_once(
         if disconnect_detection:
             trajectory["device_disconnect"] = dict(disconnect_detection)
         app_crash_page = getattr(executor, "app_crash_page_detection", None)
-        if not app_crash_page:
-            app_crash_page = _detect_app_crash_page_in_pressure_log(
-                _read_log_segment(pressure_log_path, pressure_log_offset),
-                state_manager.package_name,
-                live_crash_handler,
-            )
-        if app_crash_page:
+        if app_crash_page and "app_crash_page" not in trajectory:
             trajectory["app_crash_page"] = dict(app_crash_page)
 
         # A busy device can append megabytes of framework noise after the
@@ -5153,15 +5319,8 @@ def _run_fastbot_phase_once(
             )
             trajectory["app_process_exit"] = dict(final_process_exit_detection)
 
-        final_page_detection = _scan_log_for_detection(
-            pressure_log_path,
-            pressure_log_offset,
-            lambda content: _detect_app_crash_page_in_pressure_log(
-                content,
-                state_manager.package_name,
-                live_crash_handler,
-            ),
-        )
+        if final_page_detection is None:
+            final_page_detection = scan_pressure_log_for_crash_page()
         if isinstance(final_page_detection, Mapping):
             final_page_detection = dict(final_page_detection)
             recorder = getattr(executor, "_record_app_crash_page", None)
@@ -5173,7 +5332,7 @@ def _run_fastbot_phase_once(
                         "Unable to publish final pressure-log crash-page marker",
                         exc_info=True,
                     )
-            trajectory["app_crash_page"] = dict(final_page_detection)
+            trajectory.setdefault("app_crash_page", dict(final_page_detection))
 
         crash_evidence = trajectory.get("app_crash")
         process_evidence = trajectory.get("app_process_exit")
@@ -5335,6 +5494,8 @@ def _run_fastbot_phase_once(
         phase_error = exc
         raise
     finally:
+        stop_screen_recording()
+
         def note_cleanup_failure(
             cleanup_exc: BaseException, *, fatal: bool = True
         ) -> None:
@@ -9852,6 +10013,7 @@ def _run_test_on_device_legacy(
         report["device_info"] = DeviceManager.get_device_info(device_serial)
         package_name = str(worker_config["app"]["package_name"])
         state_manager = StateManager(device_serial, package_name)
+        state_manager.configure_input_safety(worker_config)
         executor = TestExecutor(device_serial, package_name, worker_config)
         mutex = MutexController(device_serial)
         report["foreground_recovery_strategy"] = _foreground_recovery_strategy(
@@ -10333,6 +10495,7 @@ def run_test_on_device(
         report["device_info"] = DeviceManager.get_device_info(device_serial)
         package_name = str(worker_config["app"]["package_name"])
         state_manager = StateManager(device_serial, package_name)
+        state_manager.configure_input_safety(worker_config)
         executor = TestExecutor(device_serial, package_name, worker_config)
         mutex = MutexController(device_serial)
         strategy = _foreground_recovery_strategy(state_manager)
@@ -10861,6 +11024,7 @@ def prepare_device(device_serial: str, config: Mapping[str, Any]) -> Dict[str, A
         raise RuntimeError("device is not ready or authorized: %s" % device_serial)
     package_name = str(config["app"]["package_name"])
     state_manager = StateManager(device_serial, package_name)
+    state_manager.configure_input_safety(config)
     mutex = MutexController(device_serial)
     try:
         if not mutex.acquire("uiautomator2", state_manager.get_device()):
@@ -11216,6 +11380,7 @@ def run_fastbot_only(
     worker_config["_report_dir"] = str(report_dir)
     package_name = str(worker_config["app"]["package_name"])
     state_manager = StateManager(device_serial, package_name)
+    state_manager.configure_input_safety(worker_config)
     executor = TestExecutor(device_serial, package_name, worker_config)
     mutex = MutexController(device_serial)
     report = _initial_report(worker_config, run_id, device_serial, report_dir)
@@ -14007,10 +14172,10 @@ def run_devices(
         else len(devices)
     )
     requested_workers = max(1, requested_workers)
-    max_workers = max(1, min(requested_workers, _MAX_DEVICE_WORKERS, len(runnable) or 1))
+    max_workers = max(1, min(requested_workers, len(runnable) or 1))
     if requested_workers > max_workers:
         logger.warning(
-            "Limiting device concurrency from %s to %s to protect host/ADB resources",
+            "Limiting device concurrency from %s to %s for the available target devices",
             requested_workers,
             max_workers,
         )

@@ -116,6 +116,68 @@ def touch_path_is_owned(
     return covered
 
 
+DEFAULT_IME_SETTING = "default_input_method"
+
+
+def read_default_input_method(run_adb: Callable[..., Any], timeout: float = 6.0) -> str:
+    """Return the device's current default IME id, or "" when unreadable."""
+    try:
+        result = run_adb(
+            ["shell", "settings", "get", "secure", DEFAULT_IME_SETTING], timeout=timeout,
+        )
+    except Exception:
+        return ""
+    if result is None or getattr(result, "returncode", 1) != 0:
+        return ""
+    value = str(getattr(result, "stdout", "") or "").strip().splitlines()
+    current = value[-1].strip() if value else ""
+    # An unset setting prints the literal "null" on most Android builds.
+    return "" if current.lower() in ("", "null") else current
+
+
+def ensure_default_input_method(
+    run_adb: Callable[..., Any], ime: str, timeout: float = 8.0,
+) -> Dict[str, Any]:
+    """Switch the device to ``ime`` and confirm the setting took effect.
+
+    Returns a report instead of raising so a caller can decide whether a
+    mismatching keyboard should abort the run or only be logged.  An empty
+    ``ime`` disables the check for projects that do not pin the keyboard.
+    """
+    configured = str(ime or "").strip()
+    report: Dict[str, Any] = {
+        "configured": configured, "before": "", "after": "", "switched": False,
+        "ok": True, "error": "",
+    }
+    if not configured:
+        return report
+    before = read_default_input_method(run_adb, timeout)
+    report["before"] = before
+    if before == configured:
+        report["after"] = before
+        return report
+    for command in (
+        ["shell", "ime", "enable", configured],
+        ["shell", "ime", "set", configured],
+    ):
+        try:
+            result = run_adb(command, timeout=timeout)
+        except Exception as exc:  # transport errors surface as exceptions
+            report.update(ok=False, error=str(exc))
+            return report
+        if result is None or getattr(result, "returncode", 1) != 0:
+            message = str(getattr(result, "stderr", "") or "").strip()
+            report.update(ok=False, error=message or "IME command failed")
+            return report
+    after = read_default_input_method(run_adb, timeout)
+    report["after"] = after
+    report["switched"] = after == configured
+    report["ok"] = report["switched"]
+    if not report["ok"]:
+        report["error"] = "default IME is %r after switching" % (after or "unknown")
+    return report
+
+
 def probe_input_method(
     run_adb: Callable[..., Any], timeout: float = 6.0, retries: int = 2,
 ) -> Dict[str, Any]:

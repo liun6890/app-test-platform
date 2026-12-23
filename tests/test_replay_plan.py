@@ -84,6 +84,105 @@ class ReplayPlanTests(unittest.TestCase):
             result["replay_plan"]["page_anchor"]["component"],
         )
 
+    def test_first_retained_event_uses_fastbot_top_activity_component(self):
+        package = "com.example.app"
+        activity_line = "// the top activity is com.example.app/.editor.EditorActivity\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "fastbot.log"
+            log.write_text(activity_line, encoding="utf-8")
+            result = build_replay_trajectory(
+                {
+                    "package_name": package,
+                    "events": [
+                        {
+                            "event_id": "first",
+                            "action": "click",
+                            "activity": package,
+                            "log_offset": log.stat().st_size,
+                        }
+                    ],
+                },
+                {"max_events": 10},
+                package_name=package,
+                pressure_log_path=log,
+            )
+
+        anchor = result["replay_plan"]["page_anchor"]
+        self.assertEqual(
+            "com.example.app/com.example.app.editor.EditorActivity",
+            anchor["component"],
+        )
+        self.assertEqual("fastbot_top_activity", anchor["source"])
+        self.assertEqual("first", anchor["event_id"])
+
+    def test_missing_fastbot_activity_keeps_package_level_anchor(self):
+        package = "com.example.app"
+        result = build_replay_trajectory(
+            {
+                "package_name": package,
+                "events": [
+                    {
+                        "event_id": "first",
+                        "action": "click",
+                        "activity": package,
+                        "log_offset": 0,
+                    }
+                ],
+            },
+            {"max_events": 10},
+            package_name=package,
+        )
+
+        self.assertEqual(
+            {
+                "activity": package,
+                "component": package + "/" + package,
+                "source": "structured_event",
+                "observed_at": None,
+                "event_id": "first",
+                "confidence": "activity",
+            },
+            result["replay_plan"]["page_anchor"],
+        )
+
+    def test_cached_plan_refreshes_package_anchor_from_first_action_log(self):
+        package = "com.example.app"
+        activity_line = "// the top activity is com.example.app/.EditorActivity\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "fastbot.log"
+            log.write_text(activity_line, encoding="utf-8")
+            event = {
+                "event_id": "first",
+                "action": "click",
+                "activity": package,
+                "log_offset": log.stat().st_size,
+            }
+            result = build_replay_trajectory(
+                {
+                    "package_name": package,
+                    "events": [event],
+                    "replay_plan": {
+                        "strategy": "crash_tail",
+                        "requested_window_seconds": 120,
+                        "max_events": 400,
+                        "page_anchor": {
+                            "activity": package,
+                            "component": package + "/" + package,
+                            "source": "structured_event",
+                            "confidence": "activity",
+                        },
+                    },
+                },
+                {},
+                package_name=package,
+                pressure_log_path=log,
+            )
+
+        self.assertEqual(
+            "com.example.app/com.example.app.EditorActivity",
+            result["replay_plan"]["page_anchor"]["component"],
+        )
+
 
     def test_anchor_prefers_target_owned_page_over_late_sdk_page(self):
         package = "com.nwczizrjyets.moneysaving"

@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -47,7 +47,7 @@ import {
 import { ApiError, api } from "./api";
 import { formatDate, formatDuration, formatMinutes, localizeRuntimeText, messageOf, serviceIsReachable } from "./lib/format";
 import { navItems, pageTitles, phaseLabel, reportStatusLabel, runStatusLabel, statusMeta } from "./lib/labels";
-import { MAX_SAFE_WORKERS, configFromTemplate, isActiveRun, preflightFailureDetails, runProgress, taskDevicesForRun, validRunParameters } from "./lib/runs";
+import { configFromTemplate, isActiveRun, preflightFailureDetails, runProgress, taskDevicesForRun, validRunParameters } from "./lib/runs";
 import { EmptyState, PageLoading, ServiceBanner, StatusBadge, Toggle } from "./components/common";
 import { ConfigPage, DevicesPage, Overview, ReportStatus, ReportsPage, artifactLabels, copyToClipboard } from "./pages/pages";
 import { cycleStatusLabel, deviceDiagnosis, evidenceExcerpt, failedCycleStatuses, issueDisplay, runningDeviceCount, stopReasonLabel, testDiagnosis } from "./lib/diagnosis";
@@ -68,6 +68,7 @@ const initialConfig: TestConfig = {
   throttle: 250,
   workers: 1,
   screenshot: true,
+  screenRecording: true,
   stallWatchdog: true,
   stallMode: "recover_once",
   clearAppData: true,
@@ -83,7 +84,7 @@ const initialConfig: TestConfig = {
   auditStatus: "audit",
 };
 
-const DRAFT_CACHE_KEY = "fastbot-console-draft-v2";
+const DRAFT_CACHE_KEY = "fastbot-console-draft-v3";
 type ToastTone = "success" | "error" | "info";
 type ReplayDisplay = { text: string; tone: ToastTone; startMode?: string; strategy?: string };
 
@@ -219,7 +220,7 @@ function App() {
   function applyConfig(nextConfig: TestConfig, immediately = false) {
     const normalizedConfig = {
       ...nextConfig,
-      workers: Math.min(MAX_SAFE_WORKERS, Math.max(1, Number(nextConfig.workers) || 1)),
+      workers: Math.max(1, Number(nextConfig.workers) || 1),
     };
     configRef.current = normalizedConfig;
     setConfig(normalizedConfig);
@@ -436,7 +437,7 @@ function App() {
   function configureSelectedDevices() {
     const nextConfig = {
       ...configRef.current,
-      workers: Math.min(MAX_SAFE_WORKERS, Math.max(1, selectedDevicesRef.current.length)),
+      workers: Math.max(1, selectedDevicesRef.current.length),
     };
     applyConfig(nextConfig, true);
     navigate("config");

@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import signal
+import shutil
 import subprocess
 import threading
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from .device_manager import missing_adb_message
+from .file_io import atomic_write_text
 from .mutex_controller import MutexController
 from .fastbot_assets import (
     bundled_native_remote_path,
@@ -104,6 +106,24 @@ class TestExecutor:
     """Run Fastbot and collect logs, video, screenshots, and model files."""
 
     MAX_SCREEN_RECORD_SECONDS = 180
+    SCREEN_RECORD_RETRY_DELAYS = (10.0, 30.0)
+    SCREEN_RECORD_MAX_PENDING = 4
+    SCREEN_RECORD_STALE_SECONDS = 10.0
+    SCREEN_RECORD_EARLY_EXIT_SECONDS = 2.0
+    SCREEN_RECORD_ROTATE_GRACE_SECONDS = 5.0
+    SCREEN_RECORD_MAX_START_DELAY = 60.0
+    # HONOR TNY-AL00 (EMUI 12 / Android 10, arm64) ships without AOSP's
+    # /system/bin/screenrecord.  Only this model may fall back to the bundled
+    # binary pushed to /data/local/tmp/screenrecord; every other device keeps
+    # the original "binary missing -> recording unavailable" behaviour.
+    HUAWEI_SCREEN_RECORD_MODEL = "TNY-AL00"
+    HUAWEI_SCREEN_RECORD_FALLBACK_PATH = "/data/local/tmp/screenrecord"
+    HUAWEI_SCREEN_RECORD_FALLBACK_ASSET = (
+        Path(__file__).resolve().parents[1]
+        / "tools"
+        / "screenrecord_android10_arm64"
+        / "screenrecord"
+    )
     DETACHED_PROCESS_POLL_INTERVAL_SECONDS = 1.0
     FASTBOT_STARTUP_VERIFY_SECONDS = 3.0
     FASTBOT_STARTUP_RETRY_ATTEMPTS = 3
@@ -372,8 +392,33 @@ class TestExecutor:
         self._process_files: Dict[int, BinaryIO] = {}
         self._logcat_processes: Dict[int, subprocess.Popen] = {}
         self._logcat_capture_offsets: Dict[int, int] = {}
-        self._screen_records: Dict[int, Tuple[str, Path]] = {}
+        self._screen_records: Dict[int, Tuple[str, Path, Optional[str]]] = {}
         self._screen_processes: Dict[int, subprocess.Popen] = {}
+        self._screen_record_supported: Optional[bool] = None
+        self._screen_record_fallback_active = False
+        self._screen_record_ring_lifecycle_lock = threading.RLock()
+        self._screen_record_ring_lock = threading.RLock()
+        self._screen_record_ring_stop_event: Optional[threading.Event] = None
+        self._screen_record_ring_thread: Optional[threading.Thread] = None
+        self._screen_record_pull_thread: Optional[threading.Thread] = None
+        self._screen_record_ring_process: Optional[subprocess.Popen] = None
+        self._screen_record_ring_started_at: Optional[float] = None
+        self._screen_record_ring_force_stop_attempted = False
+        self._screen_record_ring_output_dir: Optional[Path] = None
+        self._screen_record_ring_segments: List[Path] = []
+        self._screen_record_segment_times: Dict[Path, Tuple[float, Optional[float]]] = {}
+        self._screen_record_ring_options: Dict[str, Any] = {}
+        self._screen_record_ring_segment_index = 0
+        self._screen_record_ring_segment_seconds = 15
+        self._screen_record_ring_keep_segments = 3
+        self._screen_record_ring_bitrate = 4
+        self._screen_record_pending: Dict[
+            int, Tuple[subprocess.Popen, int, float]
+        ] = {}
+        self._screen_record_finalized: Set[int] = set()
+        self._screen_record_start_delay = 0.0
+        self._screen_record_next_start = 0.0
+        self._screen_record_next_warning = 0.0
         self._screenshot_jobs: Dict[int, Tuple[threading.Event, threading.Thread]] = {}
         self._fastbot_process: Optional[Any] = None
         self._fastbot_native_info: Optional[Dict[str, Any]] = None
@@ -2785,6 +2830,11 @@ class TestExecutor:
     def mark_stall_recovery_stop_requested(self) -> None:
         """Mark the next Fastbot stop as an intentional watchdog recovery stop."""
         self._stall_recovery_stop_requested = True
+        # Prevent rotation from opening a new segment during the handoff.
+        # The phase owner will finalize the current segment before recovery.
+        stop_event = self._screen_record_ring_stop_event
+        if stop_event is not None:
+            stop_event.set()
         self._record_pressure_stop_intent("stall_recovery")
 
     @property
@@ -5929,24 +5979,98 @@ class TestExecutor:
             self._close_process_file(process)
 
     def supports_screen_record(self) -> bool:
-        """Return whether this device exposes Android's screenrecord binary."""
+        """Return whether this device can record with screenrecord.
+
+        HONOR TNY-AL00 has no system screenrecord binary; only that model may
+        use the bundled AOSP fallback in /data/local/tmp/screenrecord.
+        """
+        if self._screen_record_supported is not None:
+            return self._screen_record_supported
         try:
             result = self._run_adb(
                 [
                     "shell",
-                    "sh",
-                    "-c",
-                    "test -x /system/bin/screenrecord || command -v screenrecord >/dev/null 2>&1",
+                    (
+                        "if test -x /system/bin/screenrecord || "
+                        "command -v screenrecord >/dev/null 2>&1; then echo SUPPORTED; "
+                        'elif [ "$(getprop ro.product.model)" = "%s" ]; '
+                        "then echo HUAWEI_FALLBACK; "
+                        "else echo UNSUPPORTED; fi"
+                    ) % self.HUAWEI_SCREEN_RECORD_MODEL,
                 ],
-                timeout=10,
+                timeout=5,
                 retries=1,
             )
         except RuntimeError:
             return False
-        return result.returncode == 0
+        if result.returncode == 0:
+            response = (result.stdout or "").strip()
+            if response == "SUPPORTED":
+                self._screen_record_supported = True
+            elif response == "HUAWEI_FALLBACK" and self._install_huawei_screen_record_fallback():
+                self._screen_record_fallback_active = True
+                self._screen_record_supported = True
+                logger.info(
+                    "Screen recording on %s uses the bundled TNY-AL00 screenrecord fallback",
+                    self.device_serial,
+                )
+            elif response in {"HUAWEI_FALLBACK", "UNSUPPORTED"}:
+                self._screen_record_supported = False
+                logger.warning(
+                    "Screen recording is unavailable on %s: screenrecord binary missing",
+                    self.device_serial,
+                )
+        # A transport error leaves capability unknown so the next launch can retry.
+        return self._screen_record_supported is True
+
+    def _install_huawei_screen_record_fallback(self) -> bool:
+        """Make the bundled AOSP screenrecord available on HONOR TNY-AL00.
+
+        Called only after the capability probe answered HUAWEI_FALLBACK, so no
+        other device or model is affected.
+        """
+        probe = "test -x %s && echo READY || echo MISSING" % self.HUAWEI_SCREEN_RECORD_FALLBACK_PATH
+        try:
+            result = self._run_adb(["shell", probe], timeout=5, retries=1)
+            if result.returncode == 0 and (result.stdout or "").strip() == "READY":
+                return True
+            asset = self.HUAWEI_SCREEN_RECORD_FALLBACK_ASSET
+            if not asset.is_file():
+                logger.warning("Huawei screenrecord fallback asset is missing: %s", asset)
+                return False
+            pushed = self._run_adb(
+                ["push", str(asset), self.HUAWEI_SCREEN_RECORD_FALLBACK_PATH],
+                timeout=30,
+                retries=2,
+            )
+            if pushed.returncode != 0:
+                logger.warning(
+                    "Unable to push the Huawei screenrecord fallback to %s: %s",
+                    self.device_serial,
+                    (pushed.stderr or "").strip(),
+                )
+                return False
+            chmod = self._run_adb(
+                ["shell", "chmod", "755", self.HUAWEI_SCREEN_RECORD_FALLBACK_PATH],
+                timeout=10,
+                retries=1,
+            )
+            if chmod.returncode != 0:
+                logger.warning(
+                    "Unable to mark the Huawei screenrecord fallback executable on %s",
+                    self.device_serial,
+                )
+                return False
+            verify = self._run_adb(["shell", probe], timeout=5, retries=1)
+        except RuntimeError:
+            return False
+        return verify.returncode == 0 and (verify.stdout or "").strip() == "READY"
 
     def start_screen_record(
-        self, output_file: str, max_duration: int
+        self,
+        output_file: str,
+        max_duration: int,
+        bitrate: Optional[int] = None,
     ) -> subprocess.Popen:
         """Start Android screenrecord and remember where to pull the result."""
         if not self.supports_screen_record():
@@ -5963,63 +6087,652 @@ class TestExecutor:
                 duration,
             )
         safe_serial = re.sub(r"[^A-Za-z0-9_.-]", "_", self.device_serial)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         remote_path = "/sdcard/app_press_test_%s_%s.mp4" % (safe_serial, stamp)
+        command = [
+            self.adb_path,
+            "-s",
+            self.device_serial,
+            "shell",
+            (
+                self.HUAWEI_SCREEN_RECORD_FALLBACK_PATH
+                if self._screen_record_fallback_active
+                else "screenrecord"
+            ),
+            "--time-limit",
+            str(duration),
+        ]
+        if bitrate is not None:
+            command.extend(["--bit-rate", str(max(1, int(bitrate)) * 1_000_000)])
+        command.append(remote_path)
         process = subprocess.Popen(
-            [
-                self.adb_path,
-                "-s",
-                self.device_serial,
-                "shell",
-                "screenrecord",
-                "--time-limit",
-                str(duration),
-                remote_path,
-            ],
+            command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=self._creation_flags(),
         )
-        self._screen_records[id(process)] = (remote_path, local_path)
+        remote_pid = self._find_remote_screen_record_pid(remote_path) or None
+        self._screen_records[id(process)] = (remote_path, local_path, remote_pid)
         self._screen_processes[id(process)] = process
         return process
 
+    def _find_remote_screen_record_pid(self, remote_path: str) -> Optional[str]:
+        """Find the writer, returning an empty string after a successful no-match probe."""
+        script = (
+            "for pid in $(pidof screenrecord 2>/dev/null); do "
+            "if tr '\\000' '\\n' 2>/dev/null < /proc/$pid/cmdline | "
+            "grep -Fx %s >/dev/null 2>&1; then echo $pid; fi; done"
+        ) % shlex.quote(remote_path)
+        try:
+            result = self._run_adb(["shell", script], timeout=5, retries=1)
+        except RuntimeError:
+            return None
+        if result.returncode != 0:
+            return None
+        for line in reversed((result.stdout or "").splitlines()):
+            value = line.strip()
+            if re.fullmatch(r"[1-9][0-9]*", value):
+                return value
+        return ""
+
+    @staticmethod
+    def _wait_screen_record_exit(process: subprocess.Popen, timeout: float) -> bool:
+        """Wait briefly for the adb shell that owns a recording to exit."""
+        deadline = time.monotonic() + timeout
+        while process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+        return True
+
+    def _stop_remote_screen_record(
+        self,
+        remote_pid: Optional[str],
+        remote_path: str,
+        process: subprocess.Popen,
+    ) -> bool:
+        """Interrupt the writer, then confirm its adb shell exits on the host."""
+        target = (
+            str(remote_pid)
+            if remote_pid is not None and re.fullmatch(r"[1-9][0-9]*", str(remote_pid))
+            else None
+        )
+        quoted_path = shlex.quote(remote_path)
+        signal_started_at = time.monotonic()
+
+        def send_signal(signal_name: str) -> None:
+            if target is not None:
+                command = "kill -%s %s 2>/dev/null" % (signal_name, target)
+            else:
+                command = "pkill -%s -f %s 2>/dev/null" % (signal_name, quoted_path)
+            try:
+                self._run_adb(["shell", command], timeout=5, retries=0)
+            except RuntimeError:
+                logger.debug(
+                    "Unable to send SIG%s to screenrecord on %s",
+                    signal_name,
+                    self.device_serial,
+                    exc_info=True,
+                )
+
+        send_signal("INT")
+        stopped = self._wait_screen_record_exit(process, 2.0)
+        if not stopped:
+            send_signal("TERM")
+            stopped = self._wait_screen_record_exit(process, 1.0)
+        logger.debug(
+            "Screen recording stop on %s: pid=%s pid_missing=%s reason=%s elapsed=%.2fs",
+            self.device_serial,
+            target or "unknown",
+            target is None,
+            "stop_timeout" if not stopped else "confirmed",
+            time.monotonic() - signal_started_at,
+        )
+        return stopped
+
+    def _finalize_screen_record_locked(
+        self, process: subprocess.Popen
+    ) -> Tuple[bool, bool]:
+        """Return whether the writer stopped and its recording can be pulled."""
+        identifier = id(process)
+        metadata = self._screen_records.get(identifier)
+        if metadata is None:
+            return False, False
+        if identifier in self._screen_record_finalized:
+            return True, True
+
+        remote_path, local_path, remote_pid = metadata
+        returncode = process.poll()
+        # A successful exit from the initiating adb shell confirms completion.
+        if returncode != 0:
+            remote_pid = remote_pid or self._find_remote_screen_record_pid(remote_path)
+            if returncode is not None and not remote_pid:
+                # The shell failed and the probe found no matching writer.
+                return True, False
+            self._screen_records[identifier] = (remote_path, local_path, remote_pid)
+            if not self._stop_remote_screen_record(remote_pid, remote_path, process):
+                return False, False
+        self._screen_record_finalized.add(identifier)
+        times = self._screen_record_segment_times.get(local_path)
+        if times is not None:
+            ended_at = time.time()
+            self._screen_record_segment_times[local_path] = (times[0], ended_at)
+        return True, True
+
     def stop_screen_record(self, process: subprocess.Popen) -> bool:
         """Finalize a remote screen recording, pull it, and remove the temp file."""
-        metadata = self._screen_records.pop(id(process), None)
-        self._screen_processes.pop(id(process), None)
-        if metadata is None:
-            return False
-        remote_path, local_path = metadata
+        identifier = id(process)
+        with self._screen_record_ring_lock:
+            _, ready_to_pull = self._finalize_screen_record_locked(process)
+            if not ready_to_pull:
+                return False
+            remote_path, local_path, _ = self._screen_records[identifier]
+            _, ended_at = self._screen_record_segment_times.get(local_path, (None, None))
+        pulled = False
+        partial = local_path.with_suffix(".mp4.part")
         try:
-            if process.poll() is None:
-                self._send_interrupt(process)
-                try:
-                    process.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    process.terminate()
-                    process.wait(timeout=5)
-            time.sleep(1)
+            partial.unlink(missing_ok=True)
             result = self._run_adb(
-                ["pull", remote_path, str(local_path)], timeout=120, retries=2
+                ["pull", remote_path, str(partial)], timeout=15, retries=1
             )
             if result.returncode != 0:
-                logger.error("Unable to pull screen recording: %s", result.stderr.strip())
+                logger.debug(
+                    "Unable to pull screen recording %s on %s: %s",
+                    remote_path, self.device_serial, (result.stderr or "").strip(),
+                )
                 return False
-            return local_path.is_file() and local_path.stat().st_size > 0
+            if not partial.is_file() or partial.stat().st_size == 0:
+                return False
+            if ended_at is not None:
+                os.utime(partial, (ended_at, ended_at))
+            partial.replace(local_path)
+            pulled = True
+            with self._screen_record_ring_lock:
+                self._screen_records.pop(identifier, None)
+                self._screen_processes.pop(identifier, None)
+                self._screen_record_finalized.discard(identifier)
+            return True
         except (OSError, subprocess.SubprocessError, RuntimeError):
-            logger.exception("Unable to finalize screen recording")
+            logger.debug("Unable to finalize screen recording %s", remote_path, exc_info=True)
             return False
         finally:
             try:
-                self._run_adb(
-                    ["shell", "rm", "-f", remote_path], retries=1, timeout=10
+                partial.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Unable to remove incomplete screen recording %s", partial)
+            if pulled:
+                try:
+                    self._run_adb(
+                        ["shell", "rm", "-f", remote_path], retries=1, timeout=5
+                    )
+                except RuntimeError:
+                    logger.warning(
+                        "Unable to remove remote screen-recording temp file %s",
+                        remote_path,
+                    )
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    logger.debug("Unable to reap screenrecord adb client", exc_info=True)
+
+    def start_screen_recording_ring(
+        self, output_dir: str, options: Mapping[str, Any]
+    ) -> bool:
+        """Start a bounded, per-device screen-recording ring buffer."""
+        if not isinstance(options, Mapping) or options.get("enabled") is not True:
+            return False
+        with self._screen_record_ring_lifecycle_lock, self._screen_record_ring_lock:
+            thread = self._screen_record_ring_thread
+            if thread is not None and thread.is_alive():
+                stop_event = self._screen_record_ring_stop_event
+                if stop_event is not None and not stop_event.is_set():
+                    return True
+            if self._screen_record_supported is False:
+                return False
+            self._screen_record_ring_output_dir = self._local_path(output_dir)
+            self._screen_record_ring_output_dir.mkdir(parents=True, exist_ok=True)
+            self._screen_record_ring_segment_seconds = int(
+                options.get("segment_seconds", 15)
+            )
+            self._screen_record_ring_keep_segments = int(
+                options.get("keep_segments", 3)
+            )
+            self._screen_record_ring_bitrate = int(options.get("bitrate", 4))
+            self._screen_record_ring_options = dict(options)
+            self._screen_record_start_delay = 0.0
+            self._screen_record_next_start = 0.0
+            stop_event = threading.Event()
+            if self._finish_screen_recording_segment_locked():
+                self._start_screen_recording_segment_locked()
+            if self._screen_record_supported is False:
+                return False
+            self._screen_record_ring_stop_event = stop_event
+            self._screen_record_ring_thread = threading.Thread(
+                target=self._screen_recording_ring_worker,
+                args=(stop_event,),
+                name="screen-record-ring-%s" % self.device_serial,
+                daemon=True,
+            )
+            self._screen_record_ring_thread.start()
+        logger.info(
+            "Screen recording ring buffer started on %s with %s-second segments",
+            self.device_serial,
+            self._screen_record_ring_segment_seconds,
+        )
+        return True
+
+    def _start_screen_recording_segment_locked(self) -> bool:
+        directory = self._screen_record_ring_output_dir
+        if directory is None:
+            return False
+        self._screen_record_ring_segment_index += 1
+        local_path = directory / (
+            "segment_%06d.mp4" % self._screen_record_ring_segment_index
+        )
+        started_at = time.monotonic()
+        started_wall_time = time.time()
+        try:
+            process = self.start_screen_record(
+                str(local_path),
+                self._screen_record_ring_segment_seconds,
+                bitrate=self._screen_record_ring_bitrate,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            if self._screen_record_supported is not False:
+                self._defer_screen_recording_start("could not start screenrecord")
+                logger.debug("Screenrecord start details", exc_info=True)
+            return False
+        self._screen_record_ring_process = process
+        self._screen_record_ring_started_at = started_at
+        self._screen_record_ring_force_stop_attempted = False
+        self._screen_record_segment_times[local_path] = (started_wall_time, None)
+        return True
+
+    def _screen_recording_warning(self, message: str, *args: Any) -> None:
+        now = time.monotonic()
+        if now >= self._screen_record_next_warning:
+            self._screen_record_next_warning = now + 30.0
+            logger.warning(message, *args)
+        else:
+            logger.debug(message, *args)
+
+    def _defer_screen_recording_start(self, reason: str) -> None:
+        self._screen_record_start_delay = min(
+            self.SCREEN_RECORD_MAX_START_DELAY,
+            max(2.0, self._screen_record_start_delay * 2),
+        )
+        self._screen_record_next_start = time.monotonic() + self._screen_record_start_delay
+        self._screen_recording_warning(
+            "Screen recording on %s: %s; next start in %.0f seconds",
+            self.device_serial, reason, self._screen_record_start_delay,
+        )
+
+    def _finish_screen_recording_segment_locked(self) -> bool:
+        process = self._screen_record_ring_process
+        if process is None:
+            return True
+        stopped, ready_to_pull = self._finalize_screen_record_locked(process)
+        if not stopped:
+            self._screen_record_ring_force_stop_attempted = True
+            logger.debug(
+                "Screen recording segment stop is still pending on %s; exit=%s",
+                self.device_serial,
+                process.poll(),
+            )
+            return False
+        started_at = self._screen_record_ring_started_at
+        elapsed = (
+            time.monotonic() - started_at if started_at is not None else 0.0
+        )
+        metadata = self._screen_records.get(id(process))
+        segment_name = metadata[1].name if metadata is not None else "unknown"
+        logger.debug(
+            "Screen recording segment %s finalized on %s: exit=%s elapsed=%.1fs ready_to_pull=%s",
+            segment_name,
+            self.device_serial,
+            process.poll(),
+            elapsed,
+            ready_to_pull,
+        )
+        self._screen_record_ring_process = None
+        self._screen_record_ring_started_at = None
+        self._screen_record_ring_force_stop_attempted = False
+        if ready_to_pull:
+            self._queue_screen_recording_locked(process, 0, time.monotonic())
+        else:
+            self._discard_pending_screen_recording(id(process))
+        return True
+
+    def _queue_screen_recording_locked(
+        self, process: subprocess.Popen, attempts: int, due_at: float
+    ) -> None:
+        self._screen_record_pending[id(process)] = (process, attempts, due_at)
+        if len(self._screen_record_pending) > self.SCREEN_RECORD_MAX_PENDING:
+            oldest = min(
+                self._screen_record_pending, key=lambda identifier: self._screen_records[identifier][1]
+            )
+            self._discard_pending_screen_recording(oldest)
+
+    def _save_pending_screen_recording(
+        self, process: subprocess.Popen, local_path: Path, attempts: int
+    ) -> None:
+        try:
+            saved = self.stop_screen_record(process)
+        except Exception:
+            saved = False
+            logger.exception("Unable to save screen recording %s", local_path)
+        with self._screen_record_ring_lock:
+            if saved:
+                self._retain_screen_recording_segment_locked(local_path)
+            elif attempts < len(self.SCREEN_RECORD_RETRY_DELAYS):
+                self._queue_screen_recording_locked(
+                    process, attempts + 1,
+                    time.monotonic() + self.SCREEN_RECORD_RETRY_DELAYS[attempts],
                 )
-            except RuntimeError:
+                self._screen_recording_warning(
+                    "Screen recording segment %s on %s could not be saved; queued for retry",
+                    local_path.name, self.device_serial,
+                )
+            else:
+                self._discard_pending_screen_recording(id(process))
+
+    def _retain_screen_recording_segment_locked(self, local_path: Path) -> None:
+        self._screen_record_ring_segments.append(local_path)
+        self._screen_record_ring_segments.sort()
+        while len(self._screen_record_ring_segments) > self._screen_record_ring_keep_segments:
+            expired = self._screen_record_ring_segments.pop(0)
+            self._screen_record_segment_times.pop(expired, None)
+            try:
+                expired.unlink(missing_ok=True)
+            except OSError:
                 logger.warning(
-                    "Unable to remove remote screen-recording temp file %s",
-                    remote_path,
+                    "Unable to remove expired screen-recording segment %s",
+                    expired,
                 )
+
+    def _discard_pending_screen_recording(self, identifier: int) -> None:
+        self._screen_record_pending.pop(identifier, None)
+        self._screen_record_finalized.discard(identifier)
+        self._screen_processes.pop(identifier, None)
+        metadata = self._screen_records.pop(identifier, None)
+        if metadata is not None:
+            self._screen_record_segment_times.pop(metadata[1], None)
+            self._screen_recording_warning(
+                "Giving up screen-recording segment on %s: %s",
+                self.device_serial, metadata[0],
+            )
+
+    def _retry_pending_screen_recording_locked(self, now: float) -> Optional[threading.Thread]:
+        thread = self._screen_record_pull_thread
+        if thread is not None and thread.is_alive():
+            return thread
+        for identifier, (process, attempts, due_at) in self._screen_record_pending.items():
+            if now < due_at:
+                continue
+            _, local_path, _ = self._screen_records[identifier]
+            thread = threading.Thread(
+                target=self._save_pending_screen_recording,
+                args=(process, local_path, attempts),
+                name="screen-record-pull-%s" % self.device_serial,
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except RuntimeError:
+                self._screen_record_pending[identifier] = (process, attempts, now + 1.0)
+                logger.debug("Unable to start screen-recording transfer worker", exc_info=True)
+                return None
+            # The worker cannot open the segment until this lock is released.
+            del self._screen_record_pending[identifier]
+            self._screen_record_pull_thread = thread
+            return thread
+        return None
+
+    def _screen_recording_ring_worker(self, stop_event: threading.Event) -> None:
+        while not stop_event.wait(0.1):
+            with self._screen_record_ring_lock:
+                if not stop_event.is_set():
+                    self._screen_recording_ring_step_locked(stop_event)
+
+    def _screen_recording_ring_step_locked(self, stop_event: threading.Event) -> None:
+        now = time.monotonic()
+        process = self._screen_record_ring_process
+        started_at = self._screen_record_ring_started_at
+        if (
+            process is not None and started_at is not None
+            and now >= self._screen_record_next_start
+        ):
+            elapsed = now - started_at
+            returncode = process.poll()
+            force_stop_due = (
+                elapsed >= (
+                    self._screen_record_ring_segment_seconds
+                    + self.SCREEN_RECORD_ROTATE_GRACE_SECONDS
+                )
+                and not self._screen_record_ring_force_stop_attempted
+            )
+            if (
+                returncode is not None or force_stop_due
+            ):
+                logger.debug(
+                    "Screen recording ring rotation on %s: elapsed=%.1fs exit=%s force_stop=%s",
+                    self.device_serial,
+                    elapsed,
+                    returncode,
+                    force_stop_due,
+                )
+                if self._finish_screen_recording_segment_locked():
+                    if returncode is not None and elapsed < self.SCREEN_RECORD_EARLY_EXIT_SECONDS:
+                        self._defer_screen_recording_start(
+                            "early_exit screenrecord after %.1fs (code %s)"
+                            % (elapsed, returncode)
+                        )
+                    else:
+                        self._screen_record_start_delay = 0.0
+        if stop_event.is_set():
+            return
+        if self._screen_record_ring_process is None and now >= self._screen_record_next_start:
+            self._start_screen_recording_segment_locked()
+            if self._screen_record_supported is False:
+                stop_event.set()
+                return
+        if not stop_event.is_set():
+            self._retry_pending_screen_recording_locked(time.monotonic())
+
+    def rotate_screen_recording_ring(self) -> bool:
+        """Finalize the current segment and start the next ring-buffer segment."""
+        with self._screen_record_ring_lock:
+            stop_event = self._screen_record_ring_stop_event
+            if stop_event is None or stop_event.is_set():
+                return False
+            if not self._finish_screen_recording_segment_locked() or stop_event.is_set():
+                return False
+            started = self._start_screen_recording_segment_locked()
+            self._retry_pending_screen_recording_locked(time.monotonic())
+            return started
+
+    def stop_screen_recording_ring(self) -> List[Path]:
+        """Stop the ring worker and finalize its current MP4 before returning."""
+        with self._screen_record_ring_lifecycle_lock:
+            stop_event = self._screen_record_ring_stop_event
+            if stop_event is not None:
+                stop_event.set()
+            with self._screen_record_ring_lock:
+                thread = self._screen_record_ring_thread
+                self._finish_screen_recording_segment_locked()
+                self._screen_record_ring_thread = None
+                self._screen_record_ring_stop_event = None
+                cutoff = time.monotonic()
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=1)
+            # Flush the finished segment and any due transfers before evidence
+            # is copied. Later retries stay scheduled for the next phase.
+            while True:
+                with self._screen_record_ring_lock:
+                    pull = self._retry_pending_screen_recording_locked(cutoff)
+                    if pull is None:
+                        return list(self._screen_record_ring_segments)
+                pull.join()
+
+    def collect_screen_recording_evidence(
+        self, output_dir: str, *, resume: bool = False, detected_at: Optional[str] = None
+    ) -> Dict[str, str]:
+        """Copy the most recent segments, optionally merge and resume the ring."""
+        copied_segments: List[Path] = []
+        segment_times: List[Tuple[Path, Optional[float], float]] = []
+        with self._screen_record_ring_lifecycle_lock:
+            source_segments = self.stop_screen_recording_ring()
+            if not source_segments and not self._screen_record_ring_options:
+                return {}
+            output = self._local_path(output_dir)
+            output.mkdir(parents=True, exist_ok=True)
+            for source in source_segments:
+                if not source.is_file():
+                    continue
+                target = output / ("screen_record_segment_%02d.mp4" % (len(copied_segments) + 1))
+                try:
+                    mtime = source.stat().st_mtime
+                    shutil.copy2(source, target)
+                except OSError:
+                    logger.warning(
+                        "Unable to copy screen-recording evidence %s", source,
+                        exc_info=True,
+                    )
+                    continue
+                started, ended = self._screen_record_segment_times.get(source, (None, None))
+                segment_times.append((target, started, ended if ended is not None else mtime))
+                copied_segments.append(target)
+
+        artifacts = {
+            "screen_record_segment_%02d" % index: str(path)
+            for index, path in enumerate(copied_segments, start=1)
+        }
+        if detected_at is not None:
+            manifest = output / "screen_recording.json"
+            try:
+                self._write_screen_recording_evidence_manifest(manifest, detected_at, segment_times)
+                artifacts["screen_recording_manifest"] = str(manifest)
+            except OSError:
+                logger.warning("Unable to save screen-recording timestamps", exc_info=True)
+        if len(copied_segments) >= 2:
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                logger.info(
+                    "ffmpeg is unavailable; preserving screen-recording segments separately"
+                )
+            else:
+                merged = output / "screen_record.mp4"
+                if self._merge_screen_recording_segments(
+                    ffmpeg, copied_segments, merged
+                ):
+                    artifacts["screen_record"] = str(merged)
+        if resume and self._screen_record_ring_options:
+            ring_dir = self._screen_record_ring_output_dir
+            if ring_dir is not None:
+                self.start_screen_recording_ring(
+                    str(ring_dir), self._screen_record_ring_options
+                )
+        return artifacts
+
+    def _write_screen_recording_evidence_manifest(
+        self, path: Path, detected_at: str,
+        segments: List[Tuple[Path, Optional[float], float]],
+    ) -> None:
+        def iso_time(timestamp: float) -> str:
+            return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+        try:
+            detected = datetime.fromisoformat(detected_at.replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
+            detected = None
+        age = None
+        warning = ""
+        if not segments:
+            warning = "录屏可能未覆盖崩溃画面（没有可用分段）"
+        elif detected is not None:
+            age = max(0.0, detected - max(ended for _, _, ended in segments))
+            starts_after_crash = all(
+                started is not None and started - detected > self.SCREEN_RECORD_STALE_SECONDS
+                for _, started, _ in segments
+            )
+            if age > self.SCREEN_RECORD_STALE_SECONDS or starts_after_crash:
+                warning = "录屏可能未覆盖崩溃画面"
+        manifest = {
+            "detected_at": iso_time(detected) if detected is not None else detected_at,
+            "stale_threshold_seconds": self.SCREEN_RECORD_STALE_SECONDS,
+            "seconds_since_latest_segment": round(age, 3) if age is not None else None,
+            "warning": warning,
+            "segments": [
+                {
+                    "file": segment.name,
+                    "started_at": iso_time(started) if started is not None else None,
+                    "ended_at": iso_time(ended),
+                    "time_source": "recording" if started is not None else "file_mtime",
+                }
+                for segment, started, ended in segments
+            ],
+        }
+        atomic_write_text(path, json.dumps(manifest, ensure_ascii=False, indent=2))
+
+    @staticmethod
+    def _merge_screen_recording_segments(
+        ffmpeg: str, segments: List[Path], output: Path
+    ) -> bool:
+        """Try a stream-copy merge and leave source segments intact on any failure."""
+        manifest = output.with_suffix(".concat.txt")
+        entries = []
+        for path in segments:
+            value = path.resolve().as_posix().replace("'", "'\\''")
+            entries.append("file '%s'" % value)
+        try:
+            manifest.write_text("\n".join(entries) + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(manifest),
+                    "-c",
+                    "copy",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if (
+                result.returncode == 0
+                and output.is_file()
+                and output.stat().st_size >= 24
+            ):
+                return True
+            logger.warning(
+                "ffmpeg could not merge screen-recording segments: %s",
+                str(result.stderr or "merge output is incomplete").strip(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            logger.warning(
+                "Unable to merge screen-recording segments with ffmpeg",
+                exc_info=True,
+            )
+        finally:
+            try:
+                manifest.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Unable to remove ffmpeg concat list %s", manifest)
+        try:
+            output.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Unable to remove incomplete merged screen recording %s", output)
+        return False
 
     def start_screenshot_collection(
         self, output_dir: str, interval_seconds: int
@@ -6681,6 +7394,12 @@ class TestExecutor:
 
     def cleanup(self) -> None:
         """Best-effort cleanup for all collectors and Fastbot processes."""
+        try:
+            self.stop_screen_recording_ring()
+        except Exception:
+            logger.exception("Unable to stop screen-recording ring buffer")
+        for identifier in list(self._screen_record_pending):
+            self._discard_pending_screen_recording(identifier)
         for event, _thread in list(self._screenshot_jobs.values()):
             try:
                 self.stop_screenshot_collection(event)
